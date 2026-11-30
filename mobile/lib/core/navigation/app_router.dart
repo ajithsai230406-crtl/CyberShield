@@ -20,6 +20,8 @@ import 'package:cybershield/features/safety_center/screens/safety_center_screen.
 import 'package:cybershield/features/communications/screens/communication_hub_screen.dart';
 import 'package:cybershield/features/communications/screens/communication_settings_screen.dart';
 import 'package:cybershield/features/unified_events/screens/unified_security_hub_screen.dart';
+import 'package:cybershield/features/community_reports/screens/spam_report_details_screen.dart';
+import 'package:cybershield/features/legal/screens/terms_acceptance_screen.dart';
 import 'package:cybershield/core/widgets/main_navigation_scaffold.dart';
 
 class AppRouter {
@@ -49,6 +51,8 @@ class AppRouter {
   static const String privacyPolicy = '/privacy-policy';
   static const String terms = '/terms';
   static const String safetyCenter = '/safety-center';
+  static const String spamReportDetails = '/spam-report-details';
+  static const String termsAcceptance = '/terms-acceptance';
 
   static Route<dynamic> generateRoute(RouteSettings routeSettings) {
     switch (routeSettings.name) {
@@ -130,6 +134,16 @@ class AppRouter {
         return _buildRoute(const TermsScreen());
       case safetyCenter:
         return _buildRoute(const SafetyCenterScreen());
+      case spamReportDetails:
+        final args = routeSettings.arguments as Map<String, dynamic>?;
+        return _buildRoute(SpamReportDetailsScreen(
+          reportId: args?['reportId'] as String?,
+          phoneNumber: args?['phoneNumber'] as String? ?? args?['phone'] as String?,
+          category: args?['category'] as String?,
+          target: args?['target'] as String?,
+        ));
+      case termsAcceptance:
+        return _buildRoute(const TermsAcceptanceScreen());
       default:
         return _buildRoute(const MainNavigationScaffold(initialIndex: 0));
     }

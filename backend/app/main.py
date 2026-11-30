@@ -22,7 +22,12 @@ from app.services.permission_detector import PermissionAnalyzer, PermissionAnaly
 from app.services.email_detector import EmailThreatDetector, EmailAnalysisResult
 from app.services.file_detector import FileThreatDetector, FileAnalysisResult
 from app.services.history_service import HistoryRepository
-from app.services.community_service import CommunityRepository, normalize_target, SUPPORTED_CATEGORIES
+from app.services.community_service import (
+    CommunityRepository,
+    normalize_target,
+    SUPPORTED_CATEGORIES,
+    hash_reporter_id,
+)
 from app.services.assistant_service import SecurityAssistantService
 from app.services.analytics_service import AnalyticsService
 from app.services.alert_service import AlertRepository
@@ -2862,6 +2867,13 @@ async def delete_history_item(
     tags=["Community Reporting"],
     summary="Submit a community threat report",
 )
+@app.post(
+    "/api/community/report",
+    response_model=CommunityReportResponse,
+    status_code=status.HTTP_201_CREATED,
+    tags=["Community Reporting"],
+    include_in_schema=False,
+)
 async def submit_community_report(
     request: CommunityReportCreateRequest,
     current_user: AuthenticatedUser = Depends(get_current_user),
@@ -2927,6 +2939,12 @@ async def submit_community_report(
     tags=["Community Reporting"],
     summary="List recent community threat reports with optional filtering",
 )
+@app.get(
+    "/api/community/reports",
+    response_model=CommunityReportListResponse,
+    tags=["Community Reporting"],
+    include_in_schema=False,
+)
 async def list_community_reports(
     category: Optional[str] = Query(None, description="Filter by category: phone, sms, url, qr, email, app"),
     status_filter: Optional[str] = Query(None, alias="status", description="Filter by status: PENDING, UNDER_REVIEW, VERIFIED_THREAT, REJECTED"),
@@ -2963,6 +2981,18 @@ async def list_community_reports(
     response_model=CommunityReportResponse,
     tags=["Community Reporting"],
     summary="Get single community report details by ID",
+)
+@app.get(
+    "/api/community/report/{report_id}",
+    response_model=CommunityReportResponse,
+    tags=["Community Reporting"],
+    include_in_schema=False,
+)
+@app.get(
+    "/api/community/reports/{report_id}",
+    response_model=CommunityReportResponse,
+    tags=["Community Reporting"],
+    include_in_schema=False,
 )
 async def get_community_report(
     report_id: str,
@@ -3033,6 +3063,96 @@ async def get_community_stats(
     """Retrieve macro-level community threat metrics across all categories."""
     stats = community_repo.get_stats()
     return CommunityStatsResponse(**stats)
+
+
+# ---------------------------------------------------------------------------
+# Community – Extended Endpoints (check by phone, dispute, threat-updates)
+# ---------------------------------------------------------------------------
+
+
+class CommunityDisputeRequest(BaseModel):
+    report_id: str = Field(..., min_length=1, description="ID or target of the report to dispute")
+    reason: str = Field(..., min_length=1, max_length=500, description="Reason for disputing")
+
+
+@app.get(
+    "/api/v1/community/check/{phone_number}",
+    response_model=CommunityReputationResponse,
+    tags=["Community Reporting"],
+    summary="Check phone number against community spam database",
+)
+@app.get(
+    "/api/community/check/{phone_number}",
+    response_model=CommunityReputationResponse,
+    tags=["Community Reporting"],
+    include_in_schema=False,
+)
+async def check_phone_community(
+    phone_number: str,
+    current_user: AuthenticatedUser = Depends(get_current_user_optional),
+):
+    """
+    Quickly check if a phone number has community threat reports.
+    Uses the same reputation scoring as the full reputation lookup endpoint.
+    """
+    try:
+        rep = community_repo.get_reputation_by_phone(phone_number)
+        return CommunityReputationResponse(**rep)
+    except ValueError as ve:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(ve))
+    except Exception as e:
+        raise HTTPException(status_code=status.HTTP_500_INTERNAL_SERVER_ERROR, detail=str(e))
+
+
+@app.post(
+    "/api/v1/community/dispute",
+    status_code=status.HTTP_201_CREATED,
+    tags=["Community Reporting"],
+    summary="Dispute a community report as a false positive",
+)
+@app.post(
+    "/api/community/dispute",
+    status_code=status.HTTP_201_CREATED,
+    tags=["Community Reporting"],
+    include_in_schema=False,
+)
+async def dispute_community_report(
+    request: CommunityDisputeRequest,
+    current_user: AuthenticatedUser = Depends(get_current_user),
+):
+    """Submit a dispute / false-positive claim for a community report."""
+    disputer_hash = hash_reporter_id(current_user.uid)
+    result = community_repo.submit_dispute(request.report_id, disputer_hash, request.reason)
+    if result is None:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="You have already disputed this report.",
+        )
+    return result
+
+
+@app.get(
+    "/api/v1/community/threat-updates",
+    tags=["Community Reporting"],
+    summary="Get verified threat updates for local cache synchronization",
+)
+@app.get(
+    "/api/community/threat-updates",
+    tags=["Community Reporting"],
+    include_in_schema=False,
+)
+async def get_threat_updates(
+    since: Optional[str] = Query(None, description="ISO timestamp – return threats updated since this time"),
+    limit: int = Query(100, ge=1, le=200, description="Maximum number of updates to return"),
+    current_user: AuthenticatedUser = Depends(get_current_user),
+):
+    """Return verified community threats for local cache synchronization."""
+    updates = community_repo.get_threat_updates(since_iso=since, limit=limit)
+    return {
+        "updates": updates,
+        "count": len(updates),
+        "timestamp": datetime.now(timezone.utc).isoformat(),
+    }
 
 
 # ---------------------------------------------------------------------------

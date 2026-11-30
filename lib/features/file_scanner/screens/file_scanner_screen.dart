@@ -14,6 +14,7 @@ import 'package:cybershield/core/navigation/app_router.dart';
 import 'package:cybershield/core/services/api_service.dart';
 import 'package:cybershield/core/services/firestore_history_service.dart';
 import 'package:cybershield/core/models/file_scan_result.dart';
+import 'package:cybershield/core/widgets/report_as_threat_sheet.dart';
 
 class _FilePreset {
   final String label;
@@ -759,6 +760,27 @@ class _FileScannerScreenState extends State<FileScannerScreen> {
                 ),
               ),
             ],
+          ),
+        ),
+        const SizedBox(height: 14),
+        OutlinedButton.icon(
+          onPressed: () {
+            final target = (result.sha256 != null && result.sha256!.isNotEmpty)
+                ? result.sha256!
+                : result.filename;
+            ReportAsThreatSheet.show(
+              context,
+              target: target,
+              category: 'url',
+              initialTags: result.detectedIndicators,
+            );
+          },
+          icon: const Icon(Icons.flag_rounded, color: AppColors.danger, size: 18),
+          label: const Text('Report as Threat to Community',
+              style: TextStyle(color: AppColors.danger, fontWeight: FontWeight.bold)),
+          style: OutlinedButton.styleFrom(
+            side: const BorderSide(color: AppColors.danger),
+            padding: const EdgeInsets.symmetric(vertical: 12),
           ),
         ),
       ],

@@ -12,6 +12,7 @@ import 'package:cybershield/core/navigation/app_router.dart';
 import 'package:cybershield/core/services/api_service.dart';
 import 'package:cybershield/core/services/firestore_history_service.dart';
 import 'package:cybershield/core/widgets/cybor_floating_widget.dart';
+import 'package:cybershield/core/widgets/report_as_threat_sheet.dart';
 
 class UrlScannerScreen extends StatefulWidget {
   const UrlScannerScreen({super.key});
@@ -797,6 +798,30 @@ class _UrlScannerScreenState extends State<UrlScannerScreen> {
                   icon: const Icon(Icons.smart_toy_rounded, size: 18),
                   label: const Text('Consult CYBOR AI Assistant',
                       style: TextStyle(fontWeight: FontWeight.bold, fontSize: 13)),
+                ),
+              ),
+              const SizedBox(height: 10),
+              SizedBox(
+                width: double.infinity,
+                child: OutlinedButton.icon(
+                  style: OutlinedButton.styleFrom(
+                    foregroundColor: AppColors.danger,
+                    side: BorderSide(color: AppColors.danger.withValues(alpha: 0.5)),
+                    padding: const EdgeInsets.symmetric(vertical: 12),
+                    shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(10)),
+                  ),
+                  onPressed: () {
+                    ReportAsThreatSheet.show(
+                      context,
+                      category: 'url',
+                      target: result.scannedUrl,
+                      suggestedTitle: 'Suspicious URL: ${result.classification}',
+                      suggestedTags: result.isMalicious ? ['phishing', 'malware'] : ['unsolicited'],
+                    );
+                  },
+                  icon: const Icon(Icons.flag_rounded, size: 18),
+                  label: const Text('Report as Threat to Community',
+                      style: TextStyle(fontWeight: FontWeight.w700, fontSize: 13)),
                 ),
               ),
 

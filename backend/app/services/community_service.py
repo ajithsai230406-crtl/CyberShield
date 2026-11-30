@@ -32,6 +32,7 @@ STATUS_PENDING = "PENDING"
 STATUS_UNDER_REVIEW = "UNDER_REVIEW"
 STATUS_VERIFIED_THREAT = "VERIFIED_THREAT"
 STATUS_REJECTED = "REJECTED"
+STATUS_DISPUTED = "DISPUTED"
 
 HASH_SALT = "CyberShield_Community_Report_Salt_2026_Secure"
 
@@ -203,6 +204,21 @@ class CommunityRepository:
                 conn.execute(
                     "CREATE INDEX IF NOT EXISTS idx_comm_status ON community_reports(status)"
                 )
+                conn.execute(
+                    """
+                    CREATE TABLE IF NOT EXISTS community_disputes (
+                        id TEXT PRIMARY KEY,
+                        report_id TEXT NOT NULL,
+                        disputer_hash TEXT NOT NULL,
+                        reason TEXT NOT NULL,
+                        created_at TEXT NOT NULL,
+                        UNIQUE(report_id, disputer_hash)
+                    )
+                    """
+                )
+                conn.execute(
+                    "CREATE INDEX IF NOT EXISTS idx_dispute_report ON community_disputes(report_id)"
+                )
                 conn.commit()
 
     def check_rate_limit(self, user_uid: str) -> bool:
@@ -214,6 +230,10 @@ class CommunityRepository:
         with self._lock:
             with self._get_connection() as conn:
                 conn.execute("DELETE FROM community_reports")
+                try:
+                    conn.execute("DELETE FROM community_disputes")
+                except sqlite3.OperationalError:
+                    pass
                 conn.commit()
         self.rate_limiter.reset()
 
@@ -547,3 +567,117 @@ class CommunityRepository:
                 if cursor.rowcount == 0:
                     return None
         return self.get_report_by_id(report_id)
+
+    def _ensure_disputes_table(self) -> None:
+        """Ensure community_disputes table exists."""
+        with self._lock:
+            with self._get_connection() as conn:
+                conn.execute(
+                    """
+                    CREATE TABLE IF NOT EXISTS community_disputes (
+                        id TEXT PRIMARY KEY,
+                        report_id TEXT NOT NULL,
+                        disputer_hash TEXT NOT NULL,
+                        reason TEXT NOT NULL,
+                        created_at TEXT NOT NULL,
+                        UNIQUE(report_id, disputer_hash)
+                    )
+                    """
+                )
+                conn.execute(
+                    "CREATE INDEX IF NOT EXISTS idx_dispute_report ON community_disputes(report_id)"
+                )
+                conn.commit()
+
+    def submit_dispute(
+        self, report_id: str, disputer_hash: str, reason: str
+    ) -> Optional[Dict[str, Any]]:
+        """
+        Record a user dispute against a community report or target.
+        Enforces one dispute per user per report/target.
+        Returns None if already disputed (409 Conflict).
+        """
+        self._ensure_disputes_table()
+        dispute_id = str(uuid.uuid4())
+        now_iso = datetime.now(timezone.utc).isoformat()
+        try:
+            with self._lock:
+                with self._get_connection() as conn:
+                    conn.execute(
+                        """
+                        INSERT INTO community_disputes (id, report_id, disputer_hash, reason, created_at)
+                        VALUES (?, ?, ?, ?, ?)
+                        """,
+                        (dispute_id, report_id, disputer_hash, reason[:500], now_iso),
+                    )
+                    # If this matches an existing report, update status to DISPUTED if PENDING
+                    conn.execute(
+                        """
+                        UPDATE community_reports
+                        SET status = ?, updated_at = ?
+                        WHERE (id = ? OR target = ?) AND status = ?
+                        """,
+                        (STATUS_DISPUTED, now_iso, report_id, report_id, STATUS_PENDING),
+                    )
+                    conn.commit()
+            return {
+                "id": dispute_id,
+                "report_id": report_id,
+                "reason": reason[:500],
+                "created_at": now_iso,
+            }
+        except sqlite3.IntegrityError:
+            return None
+
+    def get_threat_updates(
+        self, since_iso: Optional[str] = None, limit: int = 100
+    ) -> List[Dict[str, Any]]:
+        """
+        Return verified community threats for local cache synchronization.
+        Ordered by created_at descending.
+        """
+        limit = max(1, min(limit, 200))
+        self._ensure_disputes_table()
+        try:
+            if since_iso:
+                query = """
+                    SELECT id, category, target_display, target, title, status, is_verified, created_at, updated_at
+                    FROM community_reports
+                    WHERE (status = ? OR is_verified = 1) AND (created_at >= ? OR updated_at >= ?)
+                    ORDER BY updated_at DESC LIMIT ?
+                """
+                params = (STATUS_VERIFIED_THREAT, since_iso, since_iso, limit)
+            else:
+                query = """
+                    SELECT id, category, target_display, target, title, status, is_verified, created_at, updated_at
+                    FROM community_reports
+                    WHERE (status = ? OR is_verified = 1)
+                    ORDER BY updated_at DESC LIMIT ?
+                """
+                params = (STATUS_VERIFIED_THREAT, limit)
+
+            with self._lock:
+                with self._get_connection() as conn:
+                    rows = conn.execute(query, params).fetchall()
+
+            return [
+                {
+                    "id": r["id"],
+                    "category": r["category"],
+                    "target": r["target"],
+                    "target_display": r["target_display"] or r["target"],
+                    "title": r["title"],
+                    "status": r["status"],
+                    "is_verified": bool(r["is_verified"]),
+                    "created_at": r["created_at"],
+                    "updated_at": r["updated_at"] if "updated_at" in r.keys() else r["created_at"],
+                }
+                for r in rows
+            ]
+        except Exception:
+            return []
+
+    def get_reputation_by_phone(self, phone: str) -> Dict[str, Any]:
+        """Convenience method: normalize then look up phone reputation."""
+        norm_phone, _ = normalize_target("phone", phone)
+        return self.get_reputation("phone", norm_phone)

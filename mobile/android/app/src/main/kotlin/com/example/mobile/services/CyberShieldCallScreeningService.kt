@@ -30,6 +30,8 @@ class CyberShieldCallScreeningService : CallScreeningService() {
         const val PREFS_NAME = "cybershield_protection_prefs"
         const val KEY_PROTECTION_ENABLED = "protection_master_enabled"
         const val KEY_SILENCE_SPAM = "call_screening_silence_spam"
+        const val KEY_AUTO_BLOCK = "cybershield_auto_block_enabled"
+        const val KEY_WHITELIST = "cybershield_whitelist_numbers"
         const val KEY_API_BASE_URL = "api_base_url"
         const val KEY_AUTH_TOKEN = "auth_token"
         const val KEY_SCREENED_CALL_HISTORY = "screened_call_history"
@@ -75,9 +77,28 @@ class CyberShieldCallScreeningService : CallScreeningService() {
             return
         }
 
+        // Whitelist check: Trusted contacts bypass screening and are never blocked or silenced
+        val flutterPrefs = try {
+            getSharedPreferences("FlutterSharedPreferences", Context.MODE_PRIVATE)
+        } catch (_: Exception) { null }
+
+        val whitelistJson = flutterPrefs?.getString("flutter.cybershield_whitelist_numbers", null)
+            ?: prefs.getString(KEY_WHITELIST, "[]") ?: "[]"
+        val whitelist: List<String> = try {
+            val arr = JSONArray(whitelistJson)
+            (0 until arr.length()).map { arr.getString(it).replace(Regex("[^0-9+]"), "") }
+        } catch (_: Exception) { emptyList() }
+
+        val normIncoming = phoneNumber.replace(Regex("[^0-9+]"), "")
+        if (normIncoming.isNotEmpty() && whitelist.any { it == normIncoming || (it.length >= 7 && normIncoming.endsWith(it)) || (normIncoming.length >= 7 && it.endsWith(normIncoming)) }) {
+            respondToCall(callDetails, CallResponse.Builder().build())
+            return
+        }
+
         executor.execute {
             val responseBuilder = CallResponse.Builder()
             var wasSilenced = false
+            var wasBlocked = false
             val decision: ScreeningDecision = try {
                 evaluateCaller(prefs, phoneNumber)
             } catch (_: Exception) {
@@ -94,13 +115,25 @@ class CyberShieldCallScreeningService : CallScreeningService() {
                 )
             }
 
+            val autoBlockEnabled = flutterPrefs?.getBoolean("flutter.cybershield_auto_block_enabled", false)
+                ?: prefs.getBoolean(KEY_AUTO_BLOCK, false)
+
+            val isConfirmedThreat = decision.isKnownSpam && (decision.spamScore >= 65 || decision.recommendedAction == "block")
+
+            val shouldBlock = autoBlockEnabled && isConfirmedThreat
             val shouldSilence = autoSilenceSpam && (
                 decision.recommendedAction == "silence" ||
                     decision.recommendedAction == "block" ||
                     (decision.isKnownSpam && decision.spamScore >= 70)
                 )
 
-            if (shouldSilence) {
+            if (shouldBlock) {
+                responseBuilder.setDisallowCall(true)
+                responseBuilder.setRejectCall(true)
+                responseBuilder.setSkipCallLog(false)
+                responseBuilder.setSkipNotification(false)
+                wasBlocked = true
+            } else if (shouldSilence) {
                 responseBuilder.setSilenceCall(true)
                 responseBuilder.setSkipCallLog(false)
                 responseBuilder.setSkipNotification(false)
@@ -116,9 +149,15 @@ class CyberShieldCallScreeningService : CallScreeningService() {
 
             // Persist for user review and notify if flagged
             val timestamp = System.currentTimeMillis()
-            persistScreenedCall(prefs, phoneNumber, decision, wasSilenced, timestamp)
+            persistScreenedCall(prefs, phoneNumber, decision, wasSilenced || wasBlocked, timestamp)
 
-            if (wasSilenced) {
+            if (wasBlocked) {
+                postCallAlert(
+                    phoneNumber = phoneNumber,
+                    title = "CyberShield: Spam Call Blocked",
+                    body = "Incoming fraud call from $phoneNumber (${decision.classification}, score ${decision.spamScore}/100) was automatically blocked."
+                )
+            } else if (wasSilenced) {
                 postCallAlert(
                     phoneNumber = phoneNumber,
                     title = "CyberShield: Spam Caller Silenced",
@@ -331,8 +370,10 @@ class CyberShieldCallScreeningService : CallScreeningService() {
             val launchIntent = Intent(this, MainActivity::class.java).apply {
                 action = "com.example.mobile.ACTION_VIEW_THREAT"
                 flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP
-                putExtra("extra_screen", "call_screening")
+                putExtra("extra_screen", "spam_report_details")
                 putExtra("extra_type", "call")
+                putExtra("extra_category", "phone")
+                putExtra("extra_target", phoneNumber)
                 putExtra("extra_phone_number", phoneNumber)
                 putExtra("extra_title", title)
                 putExtra("extra_content", body)

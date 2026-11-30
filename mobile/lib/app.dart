@@ -2,8 +2,10 @@ import 'package:flutter/material.dart';
 import 'package:firebase_auth/firebase_auth.dart';
 import 'package:cybershield/core/theme/app_theme.dart';
 import 'package:cybershield/core/navigation/app_router.dart';
+import 'package:cybershield/core/services/community_cache_service.dart';
 import 'package:cybershield/features/auth/screens/login_screen.dart';
 import 'package:cybershield/features/auth/screens/email_verification_screen.dart';
+import 'package:cybershield/features/legal/screens/terms_acceptance_screen.dart';
 import 'package:cybershield/core/widgets/main_navigation_scaffold.dart';
 
 class CyberShieldApp extends StatefulWidget {
@@ -51,7 +53,24 @@ class _CyberShieldAppState extends State<CyberShieldApp> {
                   if (user != null) {
                     final isGoogle = user.providerData.any((p) => p.providerId == 'google.com');
                     if (isGoogle || user.emailVerified) {
-                      return const MainNavigationScaffold();
+                      return FutureBuilder<bool>(
+                        future: CommunityCacheService.instance.isTermsAccepted(
+                          requiredVersion: TermsAcceptanceScreen.currentTermsVersion,
+                        ),
+                        builder: (ctx, termsSnap) {
+                          if (termsSnap.connectionState == ConnectionState.waiting) {
+                            return const Scaffold(
+                              body: Center(
+                                child: CircularProgressIndicator(color: AppColors.primary),
+                              ),
+                            );
+                          }
+                          if (termsSnap.data != true) {
+                            return const TermsAcceptanceScreen();
+                          }
+                          return const MainNavigationScaffold();
+                        },
+                      );
                     } else {
                       return EmailVerificationScreen(user: user);
                     }

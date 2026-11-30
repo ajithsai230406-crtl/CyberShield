@@ -12,6 +12,7 @@ import 'package:cybershield/core/navigation/app_router.dart';
 import 'package:cybershield/core/models/protection_models.dart';
 import 'package:cybershield/core/services/api_service.dart';
 import 'package:cybershield/core/services/protection_service.dart';
+import 'package:cybershield/core/widgets/report_as_threat_sheet.dart';
 
 class ProtectionDashboardScreen extends StatefulWidget {
   const ProtectionDashboardScreen({super.key});
@@ -670,6 +671,53 @@ class _ProtectionDashboardScreenState extends State<ProtectionDashboardScreen>
                           Text(
                             _manualPhoneResult!.explanation,
                             style: const TextStyle(color: AppColors.textSecondary, fontSize: 11, height: 1.35),
+                          ),
+                          const SizedBox(height: 8),
+                          Row(
+                            children: [
+                              Expanded(
+                                child: ElevatedButton.icon(
+                                  onPressed: () {
+                                    Navigator.pushNamed(
+                                      context,
+                                      AppRouter.spamReportDetails,
+                                      arguments: {'phoneNumber': _manualPhoneResult!.normalizedNumber},
+                                    );
+                                  },
+                                  icon: const Icon(Icons.security_rounded, size: 14),
+                                  label: const Text('Community Threat Intel',
+                                      style: TextStyle(fontSize: 11, fontWeight: FontWeight.bold)),
+                                  style: ElevatedButton.styleFrom(
+                                    backgroundColor: AppColors.primary,
+                                    foregroundColor: Colors.black,
+                                    padding: const EdgeInsets.symmetric(vertical: 8),
+                                  ),
+                                ),
+                              ),
+                              const SizedBox(width: 8),
+                              Expanded(
+                                child: OutlinedButton.icon(
+                                  onPressed: () {
+                                    ReportAsThreatSheet.show(
+                                      context,
+                                      target: _manualPhoneResult!.normalizedNumber,
+                                      category: 'call',
+                                      initialTags: _manualPhoneResult!.evidenceTags,
+                                    );
+                                  },
+                                  icon: const Icon(Icons.flag_rounded, color: AppColors.danger, size: 14),
+                                  label: const Text('Report Number',
+                                      style: TextStyle(
+                                          color: AppColors.danger,
+                                          fontSize: 11,
+                                          fontWeight: FontWeight.bold)),
+                                  style: OutlinedButton.styleFrom(
+                                    side: const BorderSide(color: AppColors.danger),
+                                    padding: const EdgeInsets.symmetric(vertical: 8),
+                                  ),
+                                ),
+                              ),
+                            ],
                           ),
                         ],
                       ),

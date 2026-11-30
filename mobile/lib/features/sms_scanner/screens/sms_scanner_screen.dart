@@ -11,6 +11,7 @@ import 'package:cybershield/core/services/api_service.dart';
 import 'package:cybershield/core/services/firestore_history_service.dart';
 import 'package:cybershield/core/models/sms_scan_result.dart';
 import 'package:cybershield/core/widgets/cybor_floating_widget.dart';
+import 'package:cybershield/core/widgets/report_as_threat_sheet.dart';
 
 class SmsScannerScreen extends StatefulWidget {
   final String? initialMessage;
@@ -321,6 +322,35 @@ class _SmsScannerScreenState extends State<SmsScannerScreen>
                   icon: const Icon(Icons.smart_toy_rounded, size: 18),
                   label: const Text('Consult CYBOR AI Assistant',
                       style: TextStyle(fontWeight: FontWeight.bold, fontSize: 13)),
+                ),
+              ),
+              const SizedBox(height: 10),
+              SizedBox(
+                width: double.infinity,
+                child: OutlinedButton.icon(
+                  style: OutlinedButton.styleFrom(
+                    foregroundColor: AppColors.danger,
+                    side: BorderSide(color: AppColors.danger.withValues(alpha: 0.5)),
+                    padding: const EdgeInsets.symmetric(vertical: 12),
+                    shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(10)),
+                  ),
+                  onPressed: () {
+                    final target = (_scanResult!.target.isNotEmpty)
+                        ? _scanResult!.target
+                        : _scanResult!.scannedMessage;
+                    ReportAsThreatSheet.show(
+                      context,
+                      category: 'sms',
+                      target: target,
+                      suggestedTitle: 'Smishing SMS: ${_scanResult!.classification}',
+                      suggestedTags: _scanResult!.isMalicious
+                          ? ['phishing', 'fake_kyc', 'fraud']
+                          : ['unsolicited'],
+                    );
+                  },
+                  icon: const Icon(Icons.flag_rounded, size: 18),
+                  label: const Text('Report as Threat to Community',
+                      style: TextStyle(fontWeight: FontWeight.w700, fontSize: 13)),
                 ),
               ),
               const SizedBox(height: 12),

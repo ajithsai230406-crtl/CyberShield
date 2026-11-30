@@ -13,6 +13,7 @@ import 'package:cybershield/core/services/api_service.dart';
 import 'package:cybershield/core/services/firestore_history_service.dart';
 import 'package:cybershield/core/services/gmail_service.dart';
 import 'package:cybershield/core/models/email_scan_result.dart';
+import 'package:cybershield/core/widgets/report_as_threat_sheet.dart';
 
 class _EmailPreset {
   final String label;
@@ -1828,6 +1829,31 @@ class _EmailScannerScreenState extends State<EmailScannerScreen> {
             label: const Text(
               'Ask AI Assistant to Explain This Email Scan',
               style: TextStyle(fontWeight: FontWeight.w700),
+            ),
+          ),
+        ),
+        const SizedBox(height: 10),
+        SizedBox(
+          height: 46,
+          child: OutlinedButton.icon(
+            onPressed: () {
+              final target = result.sender.isNotEmpty
+                  ? result.sender
+                  : (result.embeddedUrls.isNotEmpty ? result.embeddedUrls.first : result.subject);
+              ReportAsThreatSheet.show(
+                context,
+                target: target,
+                category: 'email',
+                initialTags: result.threatCategories.isNotEmpty
+                    ? result.threatCategories
+                    : result.detectedIndicators,
+              );
+            },
+            icon: const Icon(Icons.flag_rounded, color: AppColors.danger, size: 18),
+            label: const Text('Report as Threat to Community',
+                style: TextStyle(color: AppColors.danger, fontWeight: FontWeight.bold)),
+            style: OutlinedButton.styleFrom(
+              side: const BorderSide(color: AppColors.danger),
             ),
           ),
         ),

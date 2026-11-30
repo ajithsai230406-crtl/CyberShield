@@ -13,6 +13,7 @@ import 'package:cybershield/core/services/api_service.dart';
 import 'package:cybershield/core/services/firestore_history_service.dart';
 import 'package:cybershield/core/models/screenshot_scan_result.dart';
 import 'package:cybershield/core/widgets/cybor_floating_widget.dart';
+import 'package:cybershield/core/widgets/report_as_threat_sheet.dart';
 
 class ScreenshotAnalysisScreen extends StatefulWidget {
   const ScreenshotAnalysisScreen({super.key});
@@ -423,6 +424,28 @@ class _ScreenshotAnalysisScreenState extends State<ScreenshotAnalysisScreen> {
                   icon: const Icon(Icons.smart_toy_rounded, size: 18),
                   label: const Text('Consult CYBOR AI Assistant',
                       style: TextStyle(fontWeight: FontWeight.bold, fontSize: 13)),
+                ),
+              ),
+              const SizedBox(height: 10),
+              OutlinedButton.icon(
+                onPressed: () {
+                  final target = _scanResult!.extractedUrls.isNotEmpty
+                      ? _scanResult!.extractedUrls.first
+                      : _scanResult!.filename;
+                  final category = _scanResult!.extractedUrls.isNotEmpty ? 'url' : 'sms';
+                  ReportAsThreatSheet.show(
+                    context,
+                    target: target,
+                    category: category,
+                    initialTags: _scanResult!.detectedIndicators,
+                  );
+                },
+                icon: const Icon(Icons.flag_rounded, color: AppColors.danger, size: 18),
+                label: const Text('Report as Threat to Community',
+                    style: TextStyle(color: AppColors.danger, fontWeight: FontWeight.bold)),
+                style: OutlinedButton.styleFrom(
+                  side: const BorderSide(color: AppColors.danger),
+                  padding: const EdgeInsets.symmetric(vertical: 12),
                 ),
               ),
               const SizedBox(height: 12),

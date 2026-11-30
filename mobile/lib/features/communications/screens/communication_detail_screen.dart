@@ -8,6 +8,8 @@ import 'package:cybershield/core/services/communication_service.dart';
 import 'package:cybershield/core/theme/app_theme.dart';
 import 'package:cybershield/core/widgets/cyber_badge.dart';
 import 'package:cybershield/core/widgets/cyber_card.dart';
+import 'package:cybershield/core/navigation/app_router.dart';
+import 'package:cybershield/core/widgets/report_as_threat_sheet.dart';
 
 class CommunicationDetailScreen extends StatelessWidget {
   final CommunicationRecord record;
@@ -385,6 +387,51 @@ class CommunicationDetailScreen extends StatelessWidget {
                 ),
               ],
             ),
+          ),
+          const SizedBox(height: 14),
+          Row(
+            children: [
+              Expanded(
+                child: ElevatedButton.icon(
+                  onPressed: () {
+                    Navigator.pushNamed(
+                      context,
+                      AppRouter.spamReportDetails,
+                      arguments: {'phoneNumber': record.senderIdentifier},
+                    );
+                  },
+                  icon: const Icon(Icons.security_rounded, size: 16),
+                  label: const Text('Community Intel',
+                      style: TextStyle(fontWeight: FontWeight.bold, fontSize: 12)),
+                  style: ElevatedButton.styleFrom(
+                    backgroundColor: AppColors.primary,
+                    foregroundColor: Colors.black,
+                    padding: const EdgeInsets.symmetric(vertical: 12),
+                  ),
+                ),
+              ),
+              const SizedBox(width: 10),
+              Expanded(
+                child: OutlinedButton.icon(
+                  onPressed: () {
+                    ReportAsThreatSheet.show(
+                      context,
+                      target: record.senderIdentifier,
+                      category: record.isCall ? 'call' : 'sms',
+                      initialTags: record.threatCategories,
+                    );
+                  },
+                  icon: const Icon(Icons.flag_rounded, color: AppColors.danger, size: 16),
+                  label: const Text('Report Number',
+                      style: TextStyle(
+                          color: AppColors.danger, fontWeight: FontWeight.bold, fontSize: 12)),
+                  style: OutlinedButton.styleFrom(
+                    side: const BorderSide(color: AppColors.danger),
+                    padding: const EdgeInsets.symmetric(vertical: 12),
+                  ),
+                ),
+              ),
+            ],
           ),
           const SizedBox(height: 24),
         ],

@@ -10,6 +10,7 @@ import 'package:cybershield/core/navigation/app_router.dart';
 import 'package:cybershield/core/services/api_service.dart';
 import 'package:cybershield/core/services/firestore_history_service.dart';
 import 'package:cybershield/core/models/dashboard_analytics.dart';
+import 'package:cybershield/core/models/community_report.dart';
 import 'package:cybershield/core/services/alert_service.dart';
 import 'package:cybershield/core/services/protection_service.dart';
 import 'package:cybershield/core/models/protection_models.dart';
@@ -38,6 +39,7 @@ class _DashboardScreenState extends State<DashboardScreen>
   String? _analyticsErrorMessage;
   int _selectedDays = 30; // 7, 30, or 0 (All-time)
   DashboardAnalytics? _analytics;
+  CommunityStats? _communityStats;
 
   @override
   void initState() {
@@ -65,11 +67,23 @@ class _DashboardScreenState extends State<DashboardScreen>
     await _checkServerHealth();
     await Future.wait([
       _loadAnalyticsData(),
+      _loadCommunityStats(),
       AlertService.instance.refreshUnreadCount(),
       ProtectionService.instance.refreshStatus(),
       CommunicationService.instance.initialize(forceRefresh: true),
       SmartAlertEngine.instance.initialize(forceRefresh: true),
     ]);
+  }
+
+  Future<void> _loadCommunityStats() async {
+    try {
+      final stats = await ApiService.getCommunityStats();
+      if (mounted) {
+        setState(() {
+          _communityStats = stats;
+        });
+      }
+    } catch (_) {}
   }
 
   Future<void> _checkServerHealth() async {
@@ -463,6 +477,8 @@ class _DashboardScreenState extends State<DashboardScreen>
           child: Column(
             crossAxisAlignment: CrossAxisAlignment.start,
             children: [
+              _buildGlimpseSection(context),
+              const SizedBox(height: 16),
               _buildSecurityPostureBanner(),
               const SizedBox(height: 16),
               _buildRealtimeProtectionBanner(context),
@@ -494,6 +510,174 @@ class _DashboardScreenState extends State<DashboardScreen>
             ],
           ),
         ),
+      ),
+    );
+  }
+
+  Widget _buildGlimpseSection(BuildContext context) {
+    return ValueListenableBuilder<CommunicationAnalytics>(
+      valueListenable: CommunicationService.instance.analyticsNotifier,
+      builder: (context, commAnalytics, _) {
+        return ValueListenableBuilder<ProtectionStatus>(
+          valueListenable: ProtectionService.instance.statusNotifier,
+          builder: (context, protStatus, _) {
+            final blockedCalls = commAnalytics.calls.threatFlaggedCount;
+            final suspiciousSms = commAnalytics.messages.threatFlaggedCount;
+            final totalThreats = (_analytics?.highRiskScans ?? 0) +
+                (_analytics?.criticalScans ?? 0) +
+                blockedCalls +
+                suspiciousSms;
+            final communityReports = _communityStats?.totalReports ?? 0;
+            final verifiedThreats = _communityStats?.verifiedThreats ?? 0;
+            final isProtected = protStatus.isNotificationAccessGranted || protStatus.isCallScreeningRoleHeld;
+
+            final glimpseItems = [
+              _GlimpseItem(
+                icon: Icons.shield_rounded,
+                value: '$totalThreats',
+                label: 'Threats Detected',
+                color: AppColors.danger,
+              ),
+              _GlimpseItem(
+                icon: Icons.phone_disabled_rounded,
+                value: '$blockedCalls',
+                label: 'Calls Blocked',
+                color: const Color(0xFFFF9F0A),
+              ),
+              _GlimpseItem(
+                icon: Icons.mark_chat_unread_rounded,
+                value: '$suspiciousSms',
+                label: 'Suspicious SMS',
+                color: const Color(0xFFBF5AF2),
+              ),
+              _GlimpseItem(
+                icon: Icons.public_rounded,
+                value: '$communityReports',
+                label: 'Crowd Reports',
+                color: const Color(0xFF5E5CE6),
+              ),
+              _GlimpseItem(
+                icon: Icons.verified_user_rounded,
+                value: '$verifiedThreats',
+                label: 'Verified Threats',
+                color: const Color(0xFF32D74B),
+              ),
+              _GlimpseItem(
+                icon: Icons.policy_rounded,
+                value: isProtected ? 'ACTIVE' : 'SETUP',
+                label: 'Device Sentry',
+                color: isProtected ? AppColors.primary : AppColors.warning,
+              ),
+            ];
+
+            return CyberShieldCard(
+              borderColor: AppColors.primary.withValues(alpha: 0.35),
+              padding: const EdgeInsets.all(14),
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Row(
+                    children: [
+                      Container(
+                        padding: const EdgeInsets.all(6),
+                        decoration: BoxDecoration(
+                          color: AppColors.primary.withValues(alpha: 0.15),
+                          borderRadius: BorderRadius.circular(8),
+                          border: Border.all(
+                            color: AppColors.primary.withValues(alpha: 0.35),
+                            width: 1,
+                          ),
+                        ),
+                        child: const Icon(Icons.flash_on_rounded,
+                            color: AppColors.primary, size: 16),
+                      ),
+                      const SizedBox(width: 8),
+                      const Expanded(
+                        child: Text(
+                          'Security Glimpse',
+                          style: TextStyle(
+                            color: AppColors.textPrimary,
+                            fontSize: 15,
+                            fontWeight: FontWeight.w800,
+                            letterSpacing: -0.2,
+                          ),
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                        ),
+                      ),
+                      const SizedBox(width: 8),
+                      CyberBadge(
+                        label: isProtected ? 'PROTECTED' : 'SETUP NEEDED',
+                        type: isProtected ? BadgeType.safe : BadgeType.warning,
+                      ),
+                    ],
+                  ),
+                  const SizedBox(height: 4),
+                  const Text(
+                    'Real-time unified posture: local on-device sentry & community threat intelligence',
+                    style: TextStyle(
+                      color: AppColors.textSecondary,
+                      fontSize: 11.5,
+                      height: 1.3,
+                    ),
+                  ),
+                  const SizedBox(height: 12),
+                  SingleChildScrollView(
+                    scrollDirection: Axis.horizontal,
+                    child: Row(
+                      children: glimpseItems
+                          .map((item) => _buildGlimpseCard(item))
+                          .toList(),
+                    ),
+                  ),
+                ],
+              ),
+            );
+          },
+        );
+      },
+    );
+  }
+
+  Widget _buildGlimpseCard(_GlimpseItem item) {
+    return Container(
+      width: 104,
+      height: 94,
+      margin: const EdgeInsets.only(right: 10),
+      padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 10),
+      decoration: BoxDecoration(
+        color: AppColors.surfaceLight,
+        borderRadius: BorderRadius.circular(12),
+        border: Border.all(color: item.color.withValues(alpha: 0.3), width: 1),
+      ),
+      child: Column(
+        mainAxisAlignment: MainAxisAlignment.center,
+        children: [
+          Icon(item.icon, color: item.color, size: 20),
+          const SizedBox(height: 4),
+          Text(
+            item.value,
+            maxLines: 1,
+            overflow: TextOverflow.ellipsis,
+            style: TextStyle(
+              color: item.color,
+              fontSize: 16,
+              fontWeight: FontWeight.w900,
+            ),
+          ),
+          const SizedBox(height: 2),
+          Text(
+            item.label,
+            maxLines: 1,
+            overflow: TextOverflow.ellipsis,
+            textAlign: TextAlign.center,
+            style: const TextStyle(
+              color: AppColors.textMuted,
+              fontSize: 9.5,
+              fontWeight: FontWeight.w600,
+            ),
+          ),
+        ],
       ),
     );
   }
@@ -2774,6 +2958,20 @@ class _DashboardScreenState extends State<DashboardScreen>
       ],
     );
   }
+}
+
+class _GlimpseItem {
+  final IconData icon;
+  final String value;
+  final String label;
+  final Color color;
+
+  const _GlimpseItem({
+    required this.icon,
+    required this.value,
+    required this.label,
+    required this.color,
+  });
 }
 
 class _ScannerCardItem {

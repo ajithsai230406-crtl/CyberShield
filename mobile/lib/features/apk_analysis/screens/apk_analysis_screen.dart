@@ -16,6 +16,7 @@ import 'package:cybershield/core/services/api_service.dart';
 import 'package:cybershield/core/services/firestore_history_service.dart';
 import 'package:cybershield/core/models/apk_scan_result.dart';
 import 'package:cybershield/core/widgets/cybor_floating_widget.dart';
+import 'package:cybershield/core/widgets/report_as_threat_sheet.dart';
 
 class _ApkPreset {
   final String label;
@@ -843,6 +844,30 @@ class _ApkAnalysisScreenState extends State<ApkAnalysisScreen> {
             icon: const Icon(Icons.smart_toy_rounded, size: 18),
             label: const Text('Consult CYBOR AI Assistant',
                 style: TextStyle(fontWeight: FontWeight.bold, fontSize: 13)),
+          ),
+        ),
+        const SizedBox(height: 10),
+        SizedBox(
+          width: double.infinity,
+          child: OutlinedButton.icon(
+            onPressed: () {
+              final target = result.packageName.isNotEmpty ? result.packageName : result.filename;
+              ReportAsThreatSheet.show(
+                context,
+                target: target,
+                category: 'app',
+                initialTags: result.comboFindings.isNotEmpty
+                    ? result.comboFindings
+                    : result.dangerousPermissions,
+              );
+            },
+            icon: const Icon(Icons.flag_rounded, color: AppColors.danger, size: 18),
+            label: const Text('Report as Threat to Community',
+                style: TextStyle(color: AppColors.danger, fontWeight: FontWeight.bold)),
+            style: OutlinedButton.styleFrom(
+              side: const BorderSide(color: AppColors.danger),
+              padding: const EdgeInsets.symmetric(vertical: 12),
+            ),
           ),
         ),
         const SizedBox(height: 12),

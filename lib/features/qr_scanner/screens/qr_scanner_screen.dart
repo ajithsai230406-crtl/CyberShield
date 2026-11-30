@@ -14,6 +14,7 @@ import 'package:cybershield/core/navigation/app_router.dart';
 import 'package:cybershield/core/services/api_service.dart';
 import 'package:cybershield/core/services/firestore_history_service.dart';
 import 'package:cybershield/core/models/qr_scan_result.dart';
+import 'package:cybershield/core/widgets/report_as_threat_sheet.dart';
 import 'package:cybershield/features/qr_scanner/screens/live_qr_camera_screen.dart';
 
 class QrScannerScreen extends StatefulWidget {
@@ -467,6 +468,28 @@ class _QrScannerScreenState extends State<QrScannerScreen>
                 const SizedBox(height: 12),
               ],
               _buildRecommendationCard(_scanResult!),
+              const SizedBox(height: 12),
+              OutlinedButton.icon(
+                onPressed: () {
+                  final target = _scanResult!.decodedPayload;
+                  final category = _scanResult!.contentType == 'upi'
+                      ? 'upi'
+                      : (_scanResult!.contentType == 'url' ? 'url' : 'qr');
+                  ReportAsThreatSheet.show(
+                    context,
+                    target: target,
+                    category: category,
+                    initialTags: _scanResult!.detectedIndicators,
+                  );
+                },
+                icon: const Icon(Icons.flag_rounded, color: AppColors.danger, size: 18),
+                label: const Text('Report as Threat to Community',
+                    style: TextStyle(color: AppColors.danger, fontWeight: FontWeight.bold)),
+                style: OutlinedButton.styleFrom(
+                  side: const BorderSide(color: AppColors.danger),
+                  padding: const EdgeInsets.symmetric(vertical: 12),
+                ),
+              ),
               const SizedBox(height: 12),
               _buildFooter(_scanResult!),
             ],

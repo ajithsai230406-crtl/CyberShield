@@ -1564,6 +1564,77 @@ class ApiService {
     }
   }
 
+  /// Dispute a community report as a false positive (requires Firebase auth)
+  static Future<Map<String, dynamic>> disputeCommunityReport(
+      String reportId, String reason) async {
+    try {
+      final headers = await _authHeaders();
+      final body = jsonEncode({'report_id': reportId, 'reason': reason});
+      final response = await http
+          .post(
+            Uri.parse('$baseUrl/api/v1/community/dispute'),
+            headers: headers,
+            body: body,
+          )
+          .timeout(timeoutDuration);
+      final data = jsonDecode(response.body) as Map<String, dynamic>;
+      if (response.statusCode == 201) return {'success': true, ...data};
+      return {
+        'success': false,
+        'error': data['detail']?.toString() ??
+            'Failed (HTTP ${response.statusCode})',
+      };
+    } catch (e) {
+      return {'success': false, 'error': 'Network error: $e'};
+    }
+  }
+
+  /// Fetch verified threat updates for local cache synchronization
+  static Future<List<Map<String, dynamic>>> getCommunityThreatUpdates(
+      {String? since}) async {
+    try {
+      final headers = await _authHeaders();
+      final qp = <String, String>{'limit': '200'};
+      if (since != null) qp['since'] = since;
+      final uri =
+          Uri.parse('$baseUrl/api/v1/community/threat-updates')
+              .replace(queryParameters: qp);
+      final response =
+          await http.get(uri, headers: headers).timeout(timeoutDuration);
+      if (response.statusCode == 200) {
+        final data = jsonDecode(response.body) as Map<String, dynamic>;
+        return (data['updates'] as List? ?? [])
+            .whereType<Map<String, dynamic>>()
+            .toList();
+      }
+      return [];
+    } catch (_) {
+      return [];
+    }
+  }
+
+  /// Check a phone number's community spam reputation (uses check endpoint)
+  static Future<CommunityReputation?> checkPhoneReputation(
+      String phone) async {
+    try {
+      final headers = await _authHeaders();
+      final encodedPhone = Uri.encodeComponent(phone);
+      final response = await http
+          .get(
+            Uri.parse('$baseUrl/api/v1/community/check/$encodedPhone'),
+            headers: headers,
+          )
+          .timeout(timeoutDuration);
+      if (response.statusCode == 200) {
+        return CommunityReputation.fromJson(
+            jsonDecode(response.body) as Map<String, dynamic>);
+      }
+      return null;
+    } catch (_) {
+      return null;
+    }
+  }
+
   /// Internal helper to POST to an AI assistant endpoint with automatic
   /// endpoint failover (USB <-> Wi-Fi) and Firebase token force-refresh on 401.
   static Future<ChatMessage?> _postAssistantEndpoint(
