@@ -2252,13 +2252,13 @@ class _DashboardScreenState extends State<DashboardScreen>
   }
 
   Widget _buildSecurityModulesGrid(BuildContext context) {
-    final modules = [
+    final coreModules = [
       _ScannerCardItem(
         icon: Icons.shield_rounded,
         title: 'Real-Time Protection',
         badge: 'Android Sentry',
         description:
-            'Permission-based notification listener, call screening, and installed apps inventory',
+            'Automated SMS listener, call screening, and package installation sentry',
         accentColor: const Color(0xFF00E5FF),
         route: AppRouter.protection,
       ),
@@ -2308,15 +2308,6 @@ class _DashboardScreenState extends State<DashboardScreen>
         route: AppRouter.apkAnalysis,
       ),
       _ScannerCardItem(
-        icon: Icons.security_rounded,
-        title: 'Permission Analyzer',
-        badge: 'Permissions & Combos',
-        description:
-            'Inspect installed app profiles or APK manifests for dangerous permission combinations',
-        accentColor: const Color(0xFFFF2D55),
-        route: AppRouter.permissionAnalyzer,
-      ),
-      _ScannerCardItem(
         icon: Icons.mark_email_read_rounded,
         title: 'Email Scanner',
         badge: 'Phishing & Links',
@@ -2333,6 +2324,27 @@ class _DashboardScreenState extends State<DashboardScreen>
             'Inspect magic bytes, disguised binaries, stealth scripts, and archive safety',
         accentColor: const Color(0xFF64D2FF),
         route: AppRouter.fileScanner,
+      ),
+    ];
+
+    final extraFeaturesAndControls = [
+      _ScannerCardItem(
+        icon: Icons.security_rounded,
+        title: 'Permission Analyzer',
+        badge: 'App Governance',
+        description:
+            'Audit installed apps or package manifests against high-risk permission clusters',
+        accentColor: const Color(0xFFFF2D55),
+        route: AppRouter.permissionAnalyzer,
+      ),
+      _ScannerCardItem(
+        icon: Icons.notifications_active_rounded,
+        title: 'Security Alerts',
+        badge: 'Threat Center',
+        description:
+            'Review critical findings, smishing, and phishing alerts with guided remediation',
+        accentColor: AppColors.danger,
+        route: AppRouter.alerts,
       ),
       _ScannerCardItem(
         icon: Icons.history_rounded,
@@ -2351,15 +2363,6 @@ class _DashboardScreenState extends State<DashboardScreen>
             'Report scams, check target reputation, and view decentralized threat intelligence',
         accentColor: const Color(0xFF32D74B),
         route: AppRouter.communityReports,
-      ),
-      _ScannerCardItem(
-        icon: Icons.notifications_active_rounded,
-        title: 'Security Alerts',
-        badge: 'Threat Center',
-        description:
-            'Review critical findings, smishing, and phishing alerts with guided remediation steps',
-        accentColor: AppColors.danger,
-        route: AppRouter.alerts,
       ),
       _ScannerCardItem(
         icon: Icons.auto_awesome_rounded,
@@ -2382,7 +2385,7 @@ class _DashboardScreenState extends State<DashboardScreen>
       _ScannerCardItem(
         icon: Icons.settings_suggest_rounded,
         title: 'Settings & Profile',
-        badge: 'Customization',
+        badge: 'System Control',
         description:
             'Select themes, cyber accent colors, alert preferences, and account security',
         accentColor: const Color(0xFF00B0FF),
@@ -2393,16 +2396,81 @@ class _DashboardScreenState extends State<DashboardScreen>
     return Column(
       crossAxisAlignment: CrossAxisAlignment.start,
       children: [
+        _buildModuleGridSection(
+          context,
+          title: 'Core Security Modules (${coreModules.length} Active)',
+          subtitle:
+              'Primary automated threat detection and specialized scanning engines',
+          icon: Icons.shield_rounded,
+          iconColor: AppColors.primary,
+          items: coreModules,
+        ),
+        const SizedBox(height: 24),
+        _buildModuleGridSection(
+          context,
+          title:
+              'Security Controls & Extra Features (${extraFeaturesAndControls.length} Available)',
+          subtitle:
+              'System management, forensic logs, community intelligence & AI advisory tools',
+          icon: Icons.tune_rounded,
+          iconColor: const Color(0xFFFF9F0A),
+          items: extraFeaturesAndControls,
+        ),
+      ],
+    );
+  }
+
+  Widget _buildModuleGridSection(
+    BuildContext context, {
+    required String title,
+    required String subtitle,
+    required IconData icon,
+    required Color iconColor,
+    required List<_ScannerCardItem> items,
+  }) {
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        Row(
+          children: [
+            Container(
+              padding: const EdgeInsets.all(6),
+              decoration: BoxDecoration(
+                color: iconColor.withValues(alpha: 0.15),
+                borderRadius: BorderRadius.circular(8),
+                border: Border.all(
+                  color: iconColor.withValues(alpha: 0.35),
+                  width: 1,
+                ),
+              ),
+              child: Icon(icon, color: iconColor, size: 16),
+            ),
+            const SizedBox(width: 8),
+            Expanded(
+              child: Text(
+                title,
+                maxLines: 1,
+                overflow: TextOverflow.ellipsis,
+                style: const TextStyle(
+                  color: AppColors.textPrimary,
+                  fontSize: 15,
+                  fontWeight: FontWeight.w700,
+                  letterSpacing: -0.2,
+                ),
+              ),
+            ),
+          ],
+        ),
+        const SizedBox(height: 4),
         Text(
-          'Security Modules & Controls (${modules.length} Available)',
+          subtitle,
           style: const TextStyle(
-            color: AppColors.textPrimary,
-            fontSize: 15,
-            fontWeight: FontWeight.w700,
-            letterSpacing: -0.2,
+            color: AppColors.textSecondary,
+            fontSize: 11.5,
+            height: 1.3,
           ),
         ),
-        const SizedBox(height: 10),
+        const SizedBox(height: 12),
         GridView.builder(
           shrinkWrap: true,
           physics: const NeverScrollableScrollPhysics(),
@@ -2412,9 +2480,9 @@ class _DashboardScreenState extends State<DashboardScreen>
             mainAxisSpacing: 10,
             mainAxisExtent: 162,
           ),
-          itemCount: modules.length,
+          itemCount: items.length,
           itemBuilder: (context, index) {
-            final item = modules[index];
+            final item = items[index];
             return CyberShieldCard(
               onTap: () => Navigator.pushNamed(context, item.route),
               padding: const EdgeInsets.all(12),
