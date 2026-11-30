@@ -110,6 +110,7 @@ class ProtectionService {
     await loadNativeScreenedCallHistory();
     startEventListener();
     await checkInitialNotificationLaunch();
+    await checkInitialSharedContent();
   }
 
   /// Check if the application was launched from a CyberShield notification tap
@@ -124,6 +125,59 @@ class ProtectionService {
     } on MissingPluginException {
       // Non-Android
     } catch (_) {}
+  }
+
+  /// Check if the application was opened via Android Share sheet (ACTION_SEND)
+  Future<void> checkInitialSharedContent() async {
+    try {
+      final payload = await _methodChannel.invokeMethod<Map<dynamic, dynamic>>('getInitialSharedContent');
+      if (payload != null && payload.isNotEmpty) {
+        final map = Map<String, dynamic>.from(payload);
+        await _methodChannel.invokeMethod('clearInitialSharedContent');
+        handleSharedContent(map);
+      }
+    } on MissingPluginException {
+      // Non-Android
+    } catch (_) {}
+  }
+
+  /// Handle shared text or file from other applications
+  void handleSharedContent(Map<String, dynamic> data) {
+    final navigator = CyberShieldApp.navigatorKey.currentState;
+    if (navigator == null) return;
+
+    final isEmail = data['isEmail'] == true;
+    final text = data['text']?.toString() ?? '';
+    final subject = data['subject']?.toString() ?? '';
+    final streamUri = data['streamUri']?.toString() ?? '';
+
+    if (isEmail || subject.isNotEmpty) {
+      navigator.pushNamed(
+        AppRouter.emailScanner,
+        arguments: {
+          'sender': '',
+          'subject': subject,
+          'title': subject,
+          'content': text,
+          'autoScan': text.isNotEmpty,
+        },
+      );
+    } else if (streamUri.isNotEmpty) {
+      navigator.pushNamed(
+        AppRouter.fileScanner,
+        arguments: {
+          'filePath': streamUri,
+        },
+      );
+    } else if (text.isNotEmpty) {
+      navigator.pushNamed(
+        AppRouter.emailScanner,
+        arguments: {
+          'content': text,
+          'autoScan': false,
+        },
+      );
+    }
   }
 
   /// Direct the user to the appropriate detection screen based on notification event
@@ -148,6 +202,7 @@ class ProtectionService {
         AppRouter.emailScanner,
         arguments: {
           'sender': data['sender'] ?? '',
+          'subject': data['subject'] ?? data['title'] ?? '',
           'title': data['title'] ?? '',
           'content': data['content'] ?? data['text'] ?? '',
           'autoScan': true,
@@ -1007,6 +1062,24 @@ class ProtectionService {
       return apps.where((a) => !a.isSystemApp).toList();
     }
     return apps;
+  }
+
+  /// Get pending shared content received from Android ACTION_SEND intent
+  static Future<Map<String, dynamic>?> getInitialSharedContent() async {
+    try {
+      final payload = await _methodChannel.invokeMethod<Map<dynamic, dynamic>>('getInitialSharedContent');
+      if (payload != null && payload.isNotEmpty) {
+        return Map<String, dynamic>.from(payload);
+      }
+    } catch (_) {}
+    return null;
+  }
+
+  /// Clear pending shared content payload
+  static Future<void> clearInitialSharedContent() async {
+    try {
+      await _methodChannel.invokeMethod('clearInitialSharedContent');
+    } catch (_) {}
   }
 }
 

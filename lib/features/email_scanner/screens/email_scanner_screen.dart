@@ -14,6 +14,7 @@ import 'package:cybershield/core/services/firestore_history_service.dart';
 import 'package:cybershield/core/services/gmail_service.dart';
 import 'package:cybershield/core/models/email_scan_result.dart';
 import 'package:cybershield/core/widgets/report_as_threat_sheet.dart';
+import 'package:cybershield/core/services/protection_service.dart';
 
 class _EmailPreset {
   final String label;
@@ -64,6 +65,22 @@ class _EmailScannerScreenState extends State<EmailScannerScreen> {
   final GmailService _gmail = GmailService.instance;
 
   static const List<_EmailPreset> _presets = [
+    _EmailPreset(
+      label: 'SBI Bank KYC Scam',
+      sender: '"SBI NetBanking Alert" <alerts-sbi@online-portal.top>',
+      subject: 'Urgent: Your SBI account will be blocked within 24 hours',
+      body:
+          'Dear Customer,\n\nYour SBI NetBanking account and PAN card linking has expired. To prevent immediate account suspension, complete your KYC update right now at http://bit.ly/sbi-kyc-renewal.\n\nEnter your netbanking user ID and OTP to verify.',
+      color: Color(0xFFFF2D55),
+    ),
+    _EmailPreset(
+      label: 'HDFC Unauthorized Debit',
+      sender: '"HDFC Card Security" <fraud-desk@freemail-service.xyz>',
+      subject: 'Security Alert: Unauthorized transaction of Rs 48,500',
+      body:
+          'Dear Cardholder,\n\nAn unauthorized debit transaction of Rs 48,500 was initiated from your debit card. If this was not you, enter your OTP and approve collect request to reverse charges immediately at http://192.168.1.100/hdfc-cancel.',
+      color: Color(0xFFFF9500),
+    ),
     _EmailPreset(
       label: 'PayPal Phishing Lure',
       sender: '"PayPal Security Support" <service-alert88@gmail.com>',
@@ -116,6 +133,24 @@ class _EmailScannerScreenState extends State<EmailScannerScreen> {
           _analyzeEmail();
         });
       }
+    } else {
+      WidgetsBinding.instance.addPostFrameCallback((_) async {
+        try {
+          final shared = await ProtectionService.getInitialSharedContent();
+          if (shared != null && shared.isNotEmpty && mounted) {
+            await ProtectionService.clearInitialSharedContent();
+            final sharedSubject = shared['subject']?.toString() ?? '';
+            final sharedText = shared['text']?.toString() ?? '';
+            if (sharedSubject.isNotEmpty && _subjectController.text.isEmpty) {
+              _subjectController.text = sharedSubject;
+            }
+            if (sharedText.isNotEmpty && _bodyController.text.isEmpty) {
+              _bodyController.text = sharedText;
+              _analyzeEmail();
+            }
+          }
+        } catch (_) {}
+      });
     }
   }
 
@@ -1629,6 +1664,34 @@ class _EmailScannerScreenState extends State<EmailScannerScreen> {
                     fontSize: 12,
                     height: 1.4),
               ),
+              if (result.metadata['offline_analysis'] == true) ...[
+                const SizedBox(height: 12),
+                Container(
+                  padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
+                  decoration: BoxDecoration(
+                    color: AppColors.primary.withValues(alpha: 0.12),
+                    borderRadius: BorderRadius.circular(8),
+                    border: Border.all(color: AppColors.primary.withValues(alpha: 0.3)),
+                  ),
+                  child: const Row(
+                    mainAxisSize: MainAxisSize.min,
+                    children: [
+                      Icon(Icons.offline_bolt_rounded, size: 14, color: AppColors.primary),
+                      SizedBox(width: 6),
+                      Expanded(
+                        child: Text(
+                          'Inspected via On-Device Heuristic Engine (Offline Shield)',
+                          style: TextStyle(
+                            color: AppColors.primary,
+                            fontSize: 11,
+                            fontWeight: FontWeight.w600,
+                          ),
+                        ),
+                      ),
+                    ],
+                  ),
+                ),
+              ],
             ],
           ),
         ),

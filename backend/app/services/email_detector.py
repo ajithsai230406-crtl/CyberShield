@@ -51,8 +51,8 @@ IMPERSONATED_BRANDS: Dict[str, List[str]] = {
     "Apple": ["apple", "icloud-security", "apple-id", "itunes-support", "appleid"],
     "Amazon": ["amazon", "amazon-billing", "prime-service", "amaz0n"],
     "Netflix": ["netflix", "netflix-billing", "netflix-update"],
-    "Banking Institution": ["chase", "wellsfargo", "bankofamerica", "citi", "barclays", "hsbc", "sbi", "hdfc", "icici"],
-    "Delivery / Courier": ["fedex", "ups", "usps", "dhl", "dhl-express", "postal-service"],
+    "Banking Institution": ["chase", "wellsfargo", "bankofamerica", "citi", "barclays", "hsbc", "sbi", "hdfc", "icici", "axisbank", "pnb", "rbi"],
+    "Delivery / Courier": ["fedex", "ups", "usps", "dhl", "dhl-express", "postal-service", "indiapost", "bluedart"],
     "Tax Authority": ["irs", "hmrc", "incometax", "cra", "ato"],
 }
 
@@ -181,6 +181,118 @@ class EmailThreatDetector:
             ),
         ]
 
+        # Fake KYC & PAN renewal fraud
+        self.kyc_patterns: List[Tuple[re.Pattern, str, int, str]] = [
+            (
+                re.compile(r"\b(kyc\s+(?:update|expired|verification|pending|incomplete)|pan\s+(?:card|update|blocked|linked)|aadhaar\s+(?:link|verify|update)|c-kyc|update\s+your\s+kyc)\b", re.IGNORECASE),
+                "Fake KYC / PAN Update",
+                25,
+                "Urges urgent KYC, PAN card, or identity renewal, a prominent vector for account takeover.",
+            ),
+        ]
+
+        # UPI and real-time banking fraud
+        self.upi_patterns: List[Tuple[re.Pattern, str, int, str]] = [
+            (
+                re.compile(r"\b(upi\s+(?:pin|id|collect|request|mandate)|gpay|phonepe|paytm\s+(?:cashback|reward|kyc)|enter\s+upi\s+pin|approve\s+collect)\b", re.IGNORECASE),
+                "UPI & Banking Fraud",
+                25,
+                "Solicits UPI PIN or collect request approvals, which debit funds directly from victim accounts.",
+            ),
+        ]
+
+        # Explicit Account Suspension Scams
+        self.account_suspension_patterns: List[Tuple[re.Pattern, str, int, str]] = [
+            (
+                re.compile(r"\b(account\s+(?:suspended|blocked|frozen|disabled|temporarily\s+locked|deactivated)|immediate\s+verification\s+required|services\s+will\s+be\s+terminated)\b", re.IGNORECASE),
+                "Account Suspension Threat",
+                20,
+                "Coerces the recipient with threats of imminent account suspension or banking freeze.",
+            ),
+        ]
+
+        # Password reset scams & fake security alerts
+        self.password_reset_patterns: List[Tuple[re.Pattern, str, int, str]] = [
+            (
+                re.compile(r"\b(password\s+(?:reset\s+request|has\s+expired|changed\s+successfully)|single-use\s+code|unusual\s+login\s+attempt|someone\s+accessed\s+your\s+account)\b", re.IGNORECASE),
+                "Password Reset Scam",
+                20,
+                "Fabricates a password reset or security breach lure to trick the user into submitting credentials.",
+            ),
+        ]
+
+        # Fake payment & refund messages
+        self.refund_patterns: List[Tuple[re.Pattern, str, int, str]] = [
+            (
+                re.compile(r"\b(refund\s+(?:approved|processed|pending|credit|issued)|tax\s+refund|overpayment\s+reimbursement|claim\s+your\s+refund)\b", re.IGNORECASE),
+                "Fake Payment & Refund Lure",
+                20,
+                "Promises unverified refunds or rebates to bait the recipient into clicking phishing portals.",
+            ),
+        ]
+
+        # Suspicious attachment references
+        self.attachment_patterns: List[Tuple[re.Pattern, str, int, str]] = [
+            (
+                re.compile(r"\b(?:attached|attachment|find\s+attached|see\s+attached)\b.*?\b(?:\.exe|\.scr|\.vbs|\.iso|\.zip|\.rar|\.bat|\.cmd|\.js|\.hta|\.apk|\.docm|\.xlsm)\b", re.IGNORECASE),
+                "Suspicious Attachment Reference",
+                30,
+                "References potentially hazardous executable, script, or macro-enabled attachments (.exe, .scr, .vbs, .iso, .zip).",
+            ),
+            (
+                re.compile(r"\b(invoice|receipt|statement|remittance|e-ticket)\s+(?:attached|in\s+attachment|attached\s+herewith)\b", re.IGNORECASE),
+                "Suspicious Attachment Reference",
+                15,
+                "Prompts opening attachments disguised as invoices or receipts without business context.",
+            ),
+        ]
+
+        # Bank notification scams
+        self.bank_notification_patterns: List[Tuple[re.Pattern, str, int, str]] = [
+            (
+                re.compile(r"\b(sbi|hdfc|icici|axis\s*bank|pnb|rbi|bank\s+of\s+baroda|canara\s+bank|kotak|chase|wells\s*fargo|citi|bank\s+of\s+america)\b.*?\b(debit|credit|account\s+statement|unauthorized|blocked|mandate|alert|transaction|overdrawn)\b", re.IGNORECASE),
+                "Fake Bank Notification",
+                20,
+                "Mimics official banking alerts or unauthorized transaction advisories.",
+            ),
+            (
+                re.compile(r"\b(netbanking\s+(?:login|blocked|expired)|transaction\s+alert\s*:\s*(?:rs|inr|\$)|bank\s+account\s+restricted)\b", re.IGNORECASE),
+                "Fake Bank Notification",
+                20,
+                "Falsely claims netbanking restriction or fraudulent transaction debit.",
+            ),
+        ]
+
+        # OTP theft attempts
+        self.otp_theft_patterns: List[Tuple[re.Pattern, str, int, str]] = [
+            (
+                re.compile(r"\b(share\s+(?:your\s+)?(?:otp|code|pin)|do\s+not\s+share\s+this\s+otp\s+with\s+anyone|forward\s+this\s+(?:otp|sms)|enter\s+otp\s+to\s+receive|provide\s+(?:otp|verification\s+code))\b", re.IGNORECASE),
+                "OTP Theft Attempt",
+                25,
+                "Attempts to trick victim into disclosing authentication OTPs or authorization codes.",
+            ),
+        ]
+
+        # Urgent financial demands
+        self.urgent_financial_patterns: List[Tuple[re.Pattern, str, int, str]] = [
+            (
+                re.compile(r"\b(urgent(?:ly)?\s+(?:pay|wire|send|transfer)|immediate\s+payment\s+required|send\s+funds\s+(?:now|immediately)|settle\s+overdue\s+balance\s+today)\b", re.IGNORECASE),
+                "Urgent Financial Demand",
+                20,
+                "Commands immediate financial transfers or settlements under high-pressure coercion.",
+            ),
+        ]
+
+        # Lottery & prize scams
+        self.lottery_patterns: List[Tuple[re.Pattern, str, int, str]] = [
+            (
+                re.compile(r"\b(lottery\s+winner|won\s+(?:a\s+)?(?:lottery|jackpot|cash\s+prize|reward)|claim\s+(?:your\s+)?(?:prize|reward|winnings)|congratulations\s+you\s+(?:have\s+)?won|lucky\s+(?:draw|winner))\b", re.IGNORECASE),
+                "Lottery & Prize Scam",
+                25,
+                "Lures recipient with fraudulent prize or lottery claims requiring fee advances.",
+            ),
+        ]
+
         # URL extraction regex (supports domain names and IPv4 addresses)
         self.url_pattern = re.compile(
             r"https?://(?:(?:[0-9]{1,3}\.){3}[0-9]{1,3}|(?:[a-zA-Z0-9-]+\.)+[a-zA-Z]{2,})(?::\d+)?(?:/[^\s\"'<>]*)?",
@@ -245,6 +357,60 @@ class EmailThreatDetector:
             }
             url_scan_results.append(url_dict)
 
+            # Detect shortened URLs
+            parsed_u = urlparse(url)
+            host = parsed_u.netloc.lower().split(":")[0]
+            if (
+                host in KNOWN_SHORTENERS
+                or any(host.endswith("." + s) for s in KNOWN_SHORTENERS)
+                or host in {"bit.ly", "tinyurl.com", "t.co", "goo.gl", "cutt.ly", "rb.gy", "is.gd", "shorturl.at"}
+            ):
+                url_threat_score = max(url_threat_score, 25)
+                categories.add("Suspicious Shortened URL")
+                indicators.append(f"Shortener: {host}")
+                findings.append(f"Contains link using URL shortening service ({host}) that conceals final destination.")
+                finding_details.append(
+                    EmailFindingDetail(
+                        indicator=f"Shortened URL: {host}",
+                        title="Suspicious Shortened URL",
+                        risk_level="Medium",
+                        explanation="URL shorteners obscure the real final landing page, commonly used in phishing to evade email gateway filters.",
+                    )
+                )
+
+            # Detect malicious open redirect patterns
+            if (
+                re.search(r"(?:[?&](?:url|redirect|dest|destination|link|target|next|r)=https?(?:%3A%2F%2F|://))", url, re.IGNORECASE)
+                or url.count("http://") + url.count("https://") > 1
+            ):
+                url_threat_score = max(url_threat_score, 25)
+                categories.add("Malicious Redirect URL")
+                indicators.append("Open Redirect Pattern")
+                findings.append(f"Link contains open redirect or bounce parameter: {url}")
+                finding_details.append(
+                    EmailFindingDetail(
+                        indicator=f"Redirect Link: {url[:45]}...",
+                        title="Malicious Redirect URL Pattern",
+                        risk_level="High",
+                        explanation="The link contains nested redirect target parameters which can redirect victims away from legitimate domains to malicious spoofed sites.",
+                    )
+                )
+
+            # Detect bare IP-based URLs
+            if re.match(r"^https?://(?:\d{1,3}\.){3}\d{1,3}", url, re.IGNORECASE):
+                url_threat_score = max(url_threat_score, 30)
+                categories.add("Suspicious IP-Based URL")
+                indicators.append(f"IP Host: {host}")
+                findings.append(f"Destination uses raw IP address instead of domain: {host}")
+                finding_details.append(
+                    EmailFindingDetail(
+                        indicator=f"IP Host: {host}",
+                        title="Suspicious IP-Based Destination",
+                        risk_level="High",
+                        explanation="Legitimate business services use established domain names, whereas direct IP hosts are characteristic of malicious hosts.",
+                    )
+                )
+
             if url_res.classification == "Malicious":
                 url_threat_score = max(url_threat_score, 40)
                 categories.add("Malicious Embedded Link")
@@ -290,6 +456,16 @@ class EmailThreatDetector:
         if "Urgency Coercion" in categories and "Malicious Embedded Link" in categories:
             raw_score += 20
             findings.append("Coercive Phishing Combo: Artificial urgency combined with dangerous destination link.")
+
+        # Assign high-level Phishing Email category when phishing triggers are present
+        if raw_score >= 35 or len(categories) >= 2 or any(
+            c in categories for c in [
+                "Credential Harvesting", "Fake Bank Notification", "Fake KYC / PAN Update",
+                "Account Suspension Threat", "OTP Theft Attempt", "Brand Display Name Spoofing",
+                "Malicious Embedded Link", "UPI & Banking Fraud"
+            ]
+        ):
+            categories.add("Phishing Email")
 
         # Clamp Risk Score
         risk_score = min(100, max(0, raw_score))
@@ -430,6 +606,9 @@ class EmailThreatDetector:
                     )
                 )
 
+        if score > 0:
+            categories.add("Impersonation and Spoofed Sender")
+
         return score
 
     def _analyze_content(
@@ -442,73 +621,40 @@ class EmailThreatDetector:
     ) -> int:
         score = 0
 
-        # Urgency Patterns
-        for pattern, cat, weight, expl in self.urgency_patterns:
-            m = pattern.search(text)
-            if m:
-                score += weight
-                categories.add(cat)
-                indicators.append(m.group(0))
-                findings.append(f"Detected urgency/fear trigger: '{m.group(0)}'")
-                details.append(
-                    EmailFindingDetail(
-                        indicator=m.group(0),
-                        title=cat,
-                        risk_level="Medium" if weight < 20 else "High",
-                        explanation=expl,
-                    )
-                )
+        pattern_groups = [
+            (self.urgency_patterns, "urgency/fear trigger"),
+            (self.credential_patterns, "credential harvesting cue"),
+            (self.financial_patterns, "financial/invoice lure"),
+            (self.courier_patterns, "delivery scam lure"),
+            (self.kyc_patterns, "KYC / identity renewal lure"),
+            (self.upi_patterns, "UPI / banking fraud trigger"),
+            (self.account_suspension_patterns, "account suspension threat"),
+            (self.password_reset_patterns, "password reset scam cue"),
+            (self.refund_patterns, "fake refund / rebate lure"),
+            (self.attachment_patterns, "suspicious attachment reference"),
+            (self.bank_notification_patterns, "fake bank notification trigger"),
+            (self.otp_theft_patterns, "OTP theft attempt cue"),
+            (self.urgent_financial_patterns, "urgent financial demand trigger"),
+            (self.lottery_patterns, "lottery / prize scam lure"),
+        ]
 
-        # Credential Patterns
-        for pattern, cat, weight, expl in self.credential_patterns:
-            m = pattern.search(text)
-            if m:
-                score += weight
-                categories.add(cat)
-                indicators.append(m.group(0))
-                findings.append(f"Detected credential harvesting cue: '{m.group(0)}'")
-                details.append(
-                    EmailFindingDetail(
-                        indicator=m.group(0),
-                        title=cat,
-                        risk_level="High" if weight < 25 else "Critical",
-                        explanation=expl,
+        for patterns, label in pattern_groups:
+            for pattern, cat, weight, expl in patterns:
+                m = pattern.search(text)
+                if m:
+                    score += weight
+                    categories.add(cat)
+                    indicators.append(m.group(0))
+                    findings.append(f"Detected {label}: '{m.group(0)}'")
+                    risk_level = "Critical" if weight >= 25 else ("High" if weight >= 20 else "Medium")
+                    details.append(
+                        EmailFindingDetail(
+                            indicator=m.group(0),
+                            title=cat,
+                            risk_level=risk_level,
+                            explanation=expl,
+                        )
                     )
-                )
-
-        # Financial Patterns
-        for pattern, cat, weight, expl in self.financial_patterns:
-            m = pattern.search(text)
-            if m:
-                score += weight
-                categories.add(cat)
-                indicators.append(m.group(0))
-                findings.append(f"Detected financial/invoice lure: '{m.group(0)}'")
-                details.append(
-                    EmailFindingDetail(
-                        indicator=m.group(0),
-                        title=cat,
-                        risk_level="Medium" if weight < 20 else "High",
-                        explanation=expl,
-                    )
-                )
-
-        # Courier Patterns
-        for pattern, cat, weight, expl in self.courier_patterns:
-            m = pattern.search(text)
-            if m:
-                score += weight
-                categories.add(cat)
-                indicators.append(m.group(0))
-                findings.append(f"Detected delivery scam lure: '{m.group(0)}'")
-                details.append(
-                    EmailFindingDetail(
-                        indicator=m.group(0),
-                        title=cat,
-                        risk_level="Medium",
-                        explanation=expl,
-                    )
-                )
 
         return score
 

@@ -56,6 +56,7 @@ class MainActivity : FlutterActivity() {
     private var pendingCommPermissionResult: MethodChannel.Result? = null
     private var pendingCommPermissionType: String? = null
     private var launchNotificationPayload: Map<String, Any?>? = null
+    private var launchSharedPayload: Map<String, Any?>? = null
 
     override fun onCreate(savedInstanceState: android.os.Bundle?) {
         super.onCreate(savedInstanceState)
@@ -76,6 +77,7 @@ class MainActivity : FlutterActivity() {
                 "screen" to (intent.getStringExtra("extra_screen") ?: ""),
                 "type" to (intent.getStringExtra("extra_type") ?: ""),
                 "sender" to (intent.getStringExtra("extra_sender") ?: ""),
+                "subject" to (intent.getStringExtra("extra_subject") ?: ""),
                 "phoneNumber" to (intent.getStringExtra("extra_phone_number") ?: ""),
                 "packageName" to (intent.getStringExtra("extra_package_name") ?: ""),
                 "appName" to (intent.getStringExtra("extra_app_name") ?: ""),
@@ -85,11 +87,35 @@ class MainActivity : FlutterActivity() {
                 "safetyScore" to intent.getIntExtra("extra_safety_score", 100),
                 "classification" to (intent.getStringExtra("extra_classification") ?: "Warning"),
                 "explanation" to (intent.getStringExtra("extra_explanation") ?: ""),
+                "recommendation" to (intent.getStringExtra("extra_recommendation") ?: ""),
                 "eventId" to (intent.getStringExtra("extra_event_id") ?: "")
             )
             launchNotificationPayload = payload
             val eventMap = HashMap(payload)
             eventMap["type"] = "notification_tap"
+            ProtectionEventBus.emitEvent(eventMap)
+        } else if (intent.action == Intent.ACTION_SEND) {
+            val mimeType = intent.type ?: ""
+            val sharedSubject = intent.getStringExtra(Intent.EXTRA_SUBJECT) ?: ""
+            val sharedText = intent.getStringExtra(Intent.EXTRA_TEXT) ?: ""
+            val streamUriStr = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                intent.getParcelableExtra(Intent.EXTRA_STREAM, Uri::class.java)?.toString() ?: ""
+            } else {
+                @Suppress("DEPRECATION")
+                (intent.getParcelableExtra<Uri>(Intent.EXTRA_STREAM))?.toString() ?: ""
+            }
+            val payload = hashMapOf<String, Any?>(
+                "action" to Intent.ACTION_SEND,
+                "mimeType" to mimeType,
+                "subject" to sharedSubject,
+                "text" to sharedText,
+                "streamUri" to streamUriStr,
+                "isEmail" to (mimeType.contains("email") || mimeType.contains("rfc822") || sharedSubject.isNotEmpty()),
+                "timestamp" to System.currentTimeMillis()
+            )
+            launchSharedPayload = payload
+            val eventMap = HashMap(payload)
+            eventMap["type"] = "share_intent"
             ProtectionEventBus.emitEvent(eventMap)
         }
     }
@@ -254,6 +280,13 @@ class MainActivity : FlutterActivity() {
                     }
                     "clearInitialNotificationPayload" -> {
                         launchNotificationPayload = null
+                        result.success(true)
+                    }
+                    "getInitialSharedContent" -> {
+                        result.success(launchSharedPayload)
+                    }
+                    "clearInitialSharedContent" -> {
+                        launchSharedPayload = null
                         result.success(true)
                     }
                     else -> result.notImplemented()

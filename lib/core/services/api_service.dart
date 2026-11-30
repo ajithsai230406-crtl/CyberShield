@@ -20,6 +20,7 @@ import 'package:cybershield/core/models/security_alert.dart';
 import 'package:cybershield/core/models/protection_models.dart';
 import 'package:cybershield/core/models/communication_models.dart';
 import 'package:cybershield/core/models/security_event_model.dart';
+import 'package:cybershield/core/services/local_email_detector.dart';
 
 class ApiService {
   static const String _prefKeyApiBaseUrl = 'cybershield_api_base_url';
@@ -1182,18 +1183,30 @@ class ApiService {
         final decoded = jsonDecode(response.body);
         return EmailScanResult.fromJson(decoded as Map<String, dynamic>);
       }
-      String errorMsg = 'Server returned code ${response.statusCode}';
-      try {
-        final err = jsonDecode(response.body);
-        if (err is Map && err.containsKey('detail')) {
-          errorMsg = err['detail'].toString();
-        }
-      } catch (_) {}
-      return EmailScanResult.error(errorMsg);
+      return LocalEmailDetector.analyze(
+        body: body,
+        sender: sender,
+        subject: subject,
+        replyTo: replyTo,
+      );
     } on TimeoutException {
-      return EmailScanResult.error('Email analysis request timed out.');
+      return LocalEmailDetector.analyze(
+        body: body,
+        sender: sender,
+        subject: subject,
+        replyTo: replyTo,
+      );
     } catch (e) {
-      return EmailScanResult.error('Email analysis failed: $e');
+      try {
+        return LocalEmailDetector.analyze(
+          body: body,
+          sender: sender,
+          subject: subject,
+          replyTo: replyTo,
+        );
+      } catch (_) {
+        return EmailScanResult.error('Email analysis failed: $e');
+      }
     }
   }
 
@@ -1233,14 +1246,12 @@ class ApiService {
         final decoded = jsonDecode(response.body);
         return EmailScanResult.fromJson(decoded as Map<String, dynamic>);
       }
-      String errorMsg = 'Server returned code ${response.statusCode}';
-      try {
-        final err = jsonDecode(response.body);
-        if (err is Map && err.containsKey('detail')) {
-          errorMsg = err['detail'].toString();
-        }
-      } catch (_) {}
-      return EmailScanResult.error(errorMsg);
+      return LocalEmailDetector.analyze(
+        body: body,
+        sender: sender,
+        subject: subject,
+        replyTo: replyTo,
+      );
     } on TimeoutException {
       return EmailScanResult.error('Gmail scan request timed out.');
     } catch (e) {

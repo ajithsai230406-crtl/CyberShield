@@ -605,6 +605,7 @@ class NotificationAnalyzeResponse(BaseModel):
     url_analyses: List[Dict[str, Any]]
     sms_risk_score: int
     overall_risk_score: int
+    risk_score: Optional[int] = None
     classification: str
     threat_types: List[str]
     has_phishing_url: bool
@@ -2050,46 +2051,96 @@ async def analyze_notification_endpoint(
         if u_res.risk_score >= 50 or u_res.classification in ["High Risk", "Critical"]:
             has_phishing_url = True
 
-    sms_res = sms_detector.analyze(combined_text)
-    threat_types = list(sms_res.threat_categories)
-    if has_phishing_url and "phishing_url" not in threat_types:
-        threat_types.append("phishing_url")
+    EMAIL_NOTIFICATION_PACKAGES = {
+        "com.google.android.gm",
+        "com.microsoft.office.outlook",
+        "com.yahoo.mobile.client.android.mail",
+        "com.samsung.android.email.provider",
+        "ch.protonmail.android",
+        "com.fsck.k9",
+        "com.zoho.mail",
+        "com.readdle.spark",
+        "com.trtf.blue",
+        "org.kman.AquaMail",
+    }
+    is_email_notification = (
+        request.package_name in EMAIL_NOTIFICATION_PACKAGES
+        or "mail" in request.package_name.lower()
+        or "email" in request.package_name.lower()
+    )
+
+    if is_email_notification:
+        # Determine sender and subject from notification metadata
+        email_sender = request.sub_text or (request.title if "@" in (request.title or "") else "")
+        email_subject = request.title if email_sender != request.title else ""
+        email_res = email_detector.analyze(
+            body=sanitized_text or combined_text,
+            sender=email_sender,
+            subject=email_subject,
+        )
+        threat_types = list(email_res.threat_categories)
+        if has_phishing_url and "Phishing URL Pattern" not in threat_types:
+            threat_types.append("Phishing URL Pattern")
+
+        overall_risk_score = max(email_res.risk_score, max_url_risk)
+        if has_phishing_url and overall_risk_score < 70:
+            overall_risk_score = max(70, overall_risk_score)
+
+        classification = email_res.classification
+        explanation = email_res.explanation
+        recommended_action = email_res.recommendation or "Do not click links or provide credentials in this email."
+        module_name_record = "email_scanner"
+        alert_category = "PHISHING_EMAIL"
+    else:
+        sms_res = sms_detector.analyze(combined_text)
+        threat_types = list(sms_res.threat_categories)
+        if has_phishing_url and "phishing_url" not in threat_types:
+            threat_types.append("phishing_url")
+
+        has_financial_urgency = any(
+            "urgency" in c.lower() or "fraud" in c.lower() or "financial" in c.lower() or "coercion" in c.lower()
+            for c in threat_types
+        )
+        has_impersonation = any("impersonat" in c.lower() for c in threat_types)
+
+        overall_risk_score = max(sms_res.risk_score, max_url_risk)
+        if has_phishing_url and overall_risk_score < 70:
+            overall_risk_score = max(70, overall_risk_score)
+
+        if overall_risk_score >= 70:
+            classification = "Critical"
+            explanation = (
+                f"Notification from '{request.package_name}' exhibits severe threat indicators: "
+                f"{', '.join(threat_types) if threat_types else 'Malicious intent detected'}."
+            )
+            recommended_action = "Do not open, click links, or follow instructions in this notification."
+        elif overall_risk_score >= 50:
+            classification = "High Risk"
+            explanation = (
+                f"Notification from '{request.package_name}' contains suspicious links or coercive urgency. "
+                f"Identified risks: {', '.join(threat_types)}."
+            )
+            recommended_action = "Verify the message directly via the organization's official app or portal."
+        elif overall_risk_score >= 35:
+            classification = "Suspicious"
+            explanation = f"Notification from '{request.package_name}' displays possible unsolicited or manipulative patterns."
+            recommended_action = "Exercise caution. Do not disclose personal or account information."
+        else:
+            classification = "Safe"
+            explanation = f"No threat indicators found in notification from '{request.package_name}'."
+            recommended_action = "Safe to view."
+
+        module_name_record = "notification_monitor"
+        alert_category = "PHISHING_URL" if has_phishing_url else ("SCAM_SMS" if "sms" in request.package_name.lower() or "messag" in request.package_name.lower() else "NOTIFICATION")
 
     has_financial_urgency = any(
         "urgency" in c.lower() or "fraud" in c.lower() or "financial" in c.lower() or "coercion" in c.lower()
         for c in threat_types
     )
-    has_impersonation = any("impersonat" in c.lower() for c in threat_types)
-
-    overall_risk_score = max(sms_res.risk_score, max_url_risk)
-    if has_phishing_url and overall_risk_score < 70:
-        overall_risk_score = max(70, overall_risk_score)
-
-    if overall_risk_score >= 70:
-        classification = "Critical"
-        explanation = (
-            f"Notification from '{request.package_name}' exhibits severe threat indicators: "
-            f"{', '.join(threat_types) if threat_types else 'Malicious intent detected'}."
-        )
-        recommended_action = "Do not open, click links, or follow instructions in this notification."
-    elif overall_risk_score >= 50:
-        classification = "High Risk"
-        explanation = (
-            f"Notification from '{request.package_name}' contains suspicious links or coercive urgency. "
-            f"Identified risks: {', '.join(threat_types)}."
-        )
-        recommended_action = "Verify the message directly via the organization's official app or portal."
-    elif overall_risk_score >= 35:
-        classification = "Suspicious"
-        explanation = f"Notification from '{request.package_name}' displays possible unsolicited or manipulative patterns."
-        recommended_action = "Exercise caution. Do not disclose personal or account information."
-    else:
-        classification = "Safe"
-        explanation = f"No threat indicators found in notification from '{request.package_name}'."
-        recommended_action = "Safe to view."
+    has_impersonation = any("impersonat" in c.lower() or "spoof" in c.lower() for c in threat_types)
+    content_risk_score = email_res.risk_score if is_email_notification else sms_res.risk_score
 
     if overall_risk_score >= 35:
-        alert_category = "PHISHING_URL" if has_phishing_url else ("SCAM_SMS" if "sms" in request.package_name.lower() or "messag" in request.package_name.lower() else "NOTIFICATION")
         target_disp = detected_urls[0] if detected_urls else (sanitized_title or sanitized_text[:30])
         alert_repo.create_alert(
             title=f"Suspicious Notification ({request.package_name})",
@@ -2105,7 +2156,7 @@ async def analyze_notification_endpoint(
 
     smart_event_engine.safe_record(
         user_id=current_user.uid,
-        module_name="notification_monitor",
+        module_name=module_name_record,
         source="communication",
         event_category="notification_threat",
         target_identifier=detected_urls[0] if detected_urls else (sanitized_title or request.package_name),
@@ -2125,8 +2176,9 @@ async def analyze_notification_endpoint(
         sanitized_text=sanitized_text,
         detected_urls=detected_urls,
         url_analyses=url_analyses,
-        sms_risk_score=sms_res.risk_score,
+        sms_risk_score=content_risk_score,
         overall_risk_score=overall_risk_score,
+        risk_score=overall_risk_score,
         classification=classification,
         threat_types=threat_types,
         has_phishing_url=has_phishing_url,
