@@ -56,7 +56,7 @@ class CyberShieldNotificationListenerService : NotificationListenerService() {
         private val OTP_PATTERN = Pattern.compile("(?i)\\b(?:code|otp|pin|password|secret|verification code|auth code|passcode)[\\s:=#\\-]+(\\d{4,8})\\b")
         private val CVV_PATTERN = Pattern.compile("(?i)\\bcvv[\\s:=]+(\\d{3,4})\\b")
         private val SECRET_KV_PATTERN = Pattern.compile("(?i)\\b(password|passwd|pwd|token|bearer)[\\s:=]+([^\\s,;]+)")
-        private val URL_PATTERN = Pattern.compile("(https?://[^\\s<>\"]+|www\\.[^\\s<>\"]+)")
+        private val URL_PATTERN = Pattern.compile("(https?://[^\\s<>\"]+|www\\.[^\\s<>\"]+|[a-zA-Z0-9.\\-]+\\.(?:ly|gd|gy|me|co|top|xyz|tk|ml|ga|cf|gq|ru|pw|cc|vip|click|work)/[^\\s<>\"]*)")
 
         private val SMS_PACKAGES = setOf(
             "com.google.android.apps.messaging",
@@ -84,19 +84,89 @@ class CyberShieldNotificationListenerService : NotificationListenerService() {
             "org.kman.AquaMail"
         )
 
-        // Known high-risk phishing keywords
+        // Known high-risk phishing & smishing keywords
         private val PHISHING_KEYWORDS = listOf(
             "account suspended", "verify login", "urgent action", "wire transfer",
             "claim reward", "tax refund", "card blocked", "unauthorized transaction",
             "immediate verification", "account compromised",
-            "kyc update", "kyc expired", "pan card", "aadhar", "aadhaar",
-            "bank account blocked", "credit card blocked", "debit card blocked",
-            "loan approved", "loan offer", "insurance claim",
-            "won lottery", "congratulations you won", "prize winner",
+            "kyc update", "kyc expired", "kyc pending", "kyc suspended", "pan card", "aadhar", "aadhaar",
+            "bank account blocked", "credit card blocked", "debit card blocked", "account will be blocked",
+            "loan approved", "pre-approved loan", "instant loan", "loan offer", "insurance claim",
+            "won lottery", "congratulations you won", "prize winner", "cashback credited", "reward points",
+            "redeem points", "electricity", "disconnected tonight", "sim blocked", "sim card",
+            "e-challan", "traffic challan", "fastag", "epfo", "pm kisan", "rummy", "teen patti",
+            "share your otp", "share otp", "enter otp", "upi pin", "upi collect", "approve collect",
             "click here to verify", "update your payment", "confirm your identity",
             "suspicious activity", "security alert", "password expired",
-            "limited time offer", "act now", "expire today", "last chance"
+            "limited time offer", "act now", "expire today", "last chance", "final notice"
         )
+
+        /**
+         * Shared on-device threat scoring for SMS, WhatsApp, and email notifications.
+         * Returns Triple(score, classification, reasons).
+         */
+        fun evaluateLocalMessageThreat(text: String, urls: List<String>, isEmail: Boolean = false): Triple<Int, String, List<String>> {
+            val lower = text.lowercase()
+            var score = 0
+            val reasons = mutableListOf<String>()
+
+            if (Regex("\\b(share|send|provide|forward|enter)\\s+(?:your\\s+)?(?:otp|pin|password|cvv)\\b").containsMatchIn(lower) ||
+                lower.contains("otp to cancel") || lower.contains("upi pin") || lower.contains("approve collect")
+            ) {
+                score += 45
+                reasons.add("Requests sensitive OTP, PIN, CVV, or UPI authorization")
+            }
+
+            if (Regex("\\b((?:kyc|pan|aadhaar)\\s+(?:pending|expired|update|suspended|blocked)|electricity\\s+.*?(?:disconnected|bill)|sim\\s+(?:card\\s+)?(?:blocked|deactivated)|e-?challan|fastag)\\b").containsMatchIn(lower)) {
+                score += 35
+                reasons.add("Matches fake KYC/PAN, utility disconnection, or SIM deactivation scam lure")
+            }
+
+            if (Regex("\\b(account\\s+(?:will\\s+be\\s+)?(?:blocked|suspended|closed|frozen)|debit card|credit card|unauthorized\\s+(?:transaction|access|debit)|final notice)\\b").containsMatchIn(lower)) {
+                score += 30
+                reasons.add("Fabricates urgent account suspension or unauthorized transaction alert")
+            }
+
+            if (Regex("\\b(won|lottery|jackpot|claim\\s+(?:your\\s+)?(?:prize|reward|refund)|pre-?approved loan|rummy|bonus cash|reward points)\\b").containsMatchIn(lower)) {
+                score += 30
+                reasons.add("Matches unsolicited prize/lottery, loan, or betting spam pattern")
+            }
+
+            if (Regex("\\b(within\\s+\\d+\\s*(?:hours?|hrs?|mins?)|immediately|urgent(?:ly)?|act now|right now)\\b").containsMatchIn(lower)) {
+                score += 20
+                reasons.add("Applies artificial deadline coercion")
+            }
+
+            val hasSuspiciousUrl = urls.any { u ->
+                val lu = u.lowercase()
+                lu.contains("192.168.") || lu.contains("10.") || lu.contains(".ru") ||
+                    lu.contains(".xyz") || lu.contains(".top") || lu.contains("bit.ly") ||
+                    lu.contains("tinyurl.") || lu.contains(".tk") || lu.contains(".ml") ||
+                    lu.contains(".ga") || lu.contains(".cf") || lu.contains(".gq") ||
+                    lu.contains("shorturl.") || lu.contains("cutt.ly") || lu.contains("rb.gy") ||
+                    lu.contains("is.gd") || lu.contains("t.co/") || lu.contains("t.me/") || lu.contains("wa.me/")
+            }
+            if (hasSuspiciousUrl) {
+                score += 35
+                reasons.add("Contains suspicious IP, high-risk TLD, or shortened redirect URL")
+            } else if (urls.isNotEmpty() && score >= 20) {
+                score += 15
+                reasons.add("Combines coercive pretext with external link")
+            }
+
+            if (isEmail && PHISHING_KEYWORDS.any { lower.contains(it) }) {
+                score = maxOf(score, 55)
+            }
+
+            val clamped = score.coerceIn(0, 100)
+            val cls = when {
+                clamped >= 70 -> "Critical"
+                clamped >= 50 -> "High Risk"
+                clamped >= 30 -> "Suspicious"
+                else -> "Safe"
+            }
+            return Triple(clamped, cls, reasons)
+        }
 
         fun redactSensitiveText(input: String): Pair<String, Boolean> {
             var text = input
@@ -307,6 +377,7 @@ class CyberShieldNotificationListenerService : NotificationListenerService() {
             lowerText.contains("password reset") || lowerText.contains("refund") ||
             lowerText.contains("lottery") || lowerText.contains("attached")
         )
+        val (localScore, localCls, localReasons) = evaluateLocalMessageThreat(combinedRaw, urls, isEmail)
 
         val storePreview = prefs.getBoolean(KEY_STORE_PREVIEW, true)
         val eventMap = hashMapOf<String, Any?>(
@@ -325,7 +396,7 @@ class CyberShieldNotificationListenerService : NotificationListenerService() {
             "detectedUrls" to urls,
             "wasRedacted" to wasRedacted,
             "storePreview" to storePreview,
-            "isLikelySuspicious" to (hasPhishingKeywords || hasSuspiciousUrl || isEmailPhishingTrigger)
+            "isLikelySuspicious" to (hasPhishingKeywords || hasSuspiciousUrl || isEmailPhishingTrigger || localScore >= 40)
         )
 
         // Emit event to Flutter app if running AND persist to queue for offline/background capture
@@ -338,7 +409,8 @@ class CyberShieldNotificationListenerService : NotificationListenerService() {
         val localHighConfidenceThreat = hasSuspiciousUrl ||
             (hasPhishingKeywords && urls.isNotEmpty()) ||
             phishingKeywordCount >= 2 ||
-            isEmailPhishingTrigger
+            isEmailPhishingTrigger ||
+            localScore >= 45
         val apiBaseUrl = prefs.getString(KEY_API_BASE_URL, null)?.trim()?.trimEnd('/')
         if (!apiBaseUrl.isNullOrEmpty()) {
             val authToken = prefs.getString(KEY_AUTH_TOKEN, null)?.trim()
@@ -359,11 +431,12 @@ class CyberShieldNotificationListenerService : NotificationListenerService() {
                 localFallbackThreat = localHighConfidenceThreat
             )
         } else if (localHighConfidenceThreat) {
-            val alertTitle = if (isEmail) "CyberShield Alert: Phishing Email Detected" else "CyberShield Warning [Notification Monitor]"
+            val alertTitle = if (isEmail) "CyberShield Alert: Phishing Email Detected" else "CyberShield $localCls [$sourceAppLabel]"
+            val reasonText = if (localReasons.isNotEmpty()) localReasons.joinToString(". ") else "Suspicious phishing pattern detected in $sourceAppLabel notification."
             val alertMsg = if (isEmail) {
-                "Sender: $emailSender\nSuspicious phishing indicator detected in $sourceAppLabel email. Do not tap links."
+                "Sender: $emailSender\n$reasonText Do not tap links."
             } else {
-                "Suspicious link detected in $sourceAppLabel notification. Do not tap or submit credentials."
+                "$reasonText ($localScore% risk). Do not tap links or share OTPs."
             }
             postLocalAlert(
                 title = alertTitle,
@@ -374,10 +447,10 @@ class CyberShieldNotificationListenerService : NotificationListenerService() {
                 sender = if (isEmail) emailSender else sanitizedTitle.ifEmpty { sourceAppLabel },
                 subject = emailSubject,
                 content = sanitizedText,
-                riskScore = 70,
-                classification = "High Risk",
-                explanation = "Suspicious phishing patterns detected in $sourceAppLabel notification.",
-                recommendation = "Do not click links or provide credentials. Inspect in CyberShield Email Scanner."
+                riskScore = maxOf(65, localScore),
+                classification = if (localScore >= 70) "Critical" else "High Risk",
+                explanation = reasonText,
+                recommendation = "Do not click links or provide credentials."
             )
         }
     }

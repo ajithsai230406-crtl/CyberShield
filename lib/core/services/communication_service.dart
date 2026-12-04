@@ -14,6 +14,7 @@ import 'package:cybershield/core/models/communication_models.dart';
 import 'package:cybershield/core/services/api_service.dart';
 import 'package:cybershield/core/services/alert_service.dart';
 import 'package:cybershield/core/services/gmail_service.dart';
+import 'package:cybershield/core/services/local_communication_detector.dart';
 import 'package:cybershield/core/services/protection_service.dart';
 import 'package:cybershield/core/services/smart_alert_engine.dart';
 
@@ -273,41 +274,55 @@ class CommunicationService {
       metadata: metadata,
     );
 
-    // Offline / backend unavailable safe fallback:
-    // Record accurately as 'unanalyzed' (never fabricate a threat score or falsely mark as safe/spam!)
+    // Offline / backend unavailable OR stale remote classification guard:
+    // Run LocalCommunicationDetector so spam calls (including Carrier CNAP 'Spam Alert From Jio',
+    // TRAI 140/1600, cloud telephony, community cache) and smishing SMS are NEVER marked Safe 0%.
     if (record == null) {
-      final preview = settings.storeMessagePreview
-          ? (sanitizedContent.isNotEmpty
-              ? sanitizedContent
-              : (sanitizedSubject.isNotEmpty ? sanitizedSubject : ''))
-          : '';
-      record = CommunicationRecord(
-        recordId: 'comm-local-${ts.millisecondsSinceEpoch}-${dedupKey.hashCode.abs()}',
+      record = await LocalCommunicationDetector.evaluateOfflineCommunication(
         userId: currentUserId,
         communicationType: type,
         sourceApp: sourceApp,
         senderIdentifier: sanitizedSender,
         callerName: callerName,
-        messagePreview: preview.length > 220 ? preview.substring(0, 220) : preview,
+        subject: sanitizedSubject,
+        content: sanitizedContent,
         timestamp: ts,
-        riskScore: 0,
-        classification: 'Unavailable',
-        threatCategories: const [],
-        findings: const ['Backend threat engine was unreachable at capture time.'],
-        explanation: type == 'call'
-            ? 'Backend unreachable; caller reputation could not be verified. Call allowed safely without blocking. Audio is never analyzed.'
-            : 'Backend unreachable; message was recorded as unanalyzed without fabricating a risk score.',
-        recommendedAction: 'Reconnect to CyberShield backend and tap Sync to analyze.',
-        analysisStatus: 'unanalyzed',
+        storePreview: settings.storeMessagePreview,
         isKnownContact: isKnownContact,
         callStatus: callStatus,
-        spamReputation: type == 'call' ? 'unknown' : null,
-        metadata: {
-          ...?metadata,
-          'offline_capture': true,
-          if (type == 'call') 'audio_analyzed': false,
-        },
+        metadata: metadata,
       );
+    } else if (type == 'call' && record.riskScore < 41) {
+      final localCall = await LocalCommunicationDetector.evaluateCall(
+        phoneNumber: sanitizedSender,
+        callerName: callerName ?? record.callerName,
+      );
+      if (localCall.riskScore > record.riskScore) {
+        final effectiveKnown = localCall.hasCarrierSpamLabel ? false : record.isKnownContact;
+        record = CommunicationRecord(
+          recordId: record.recordId,
+          userId: record.userId,
+          communicationType: record.communicationType,
+          sourceApp: record.sourceApp,
+          senderIdentifier: record.senderIdentifier,
+          callerName: record.callerName ?? callerName,
+          messagePreview:
+              'Incoming call (${record.callStatus ?? 'incoming'}) • ${effectiveKnown == true ? 'Known contact' : 'Unknown caller'}',
+          timestamp: record.timestamp,
+          riskScore: localCall.riskScore,
+          classification: localCall.classification,
+          threatCategories: {...record.threatCategories, ...localCall.threatCategories}.toList(),
+          findings: {...record.findings, ...localCall.findings}.toList(),
+          explanation: localCall.explanation,
+          recommendedAction: localCall.recommendedAction,
+          analysisStatus: 'analyzed',
+          isKnownContact: effectiveKnown,
+          callStatus: record.callStatus,
+          spamReputation: localCall.spamReputation,
+          isDuplicate: false,
+          metadata: {...record.metadata, 'local_heuristic_upgrade': true},
+        );
+      }
     }
 
     if (!record.isDuplicate) {
@@ -507,7 +522,8 @@ class CommunicationService {
       final remoteAnalytics = await ApiService.getCommunicationAnalytics(period: _currentPeriod);
 
       if (remoteHistory != null) {
-        final remoteRecords = remoteHistory['records'] as List<CommunicationRecord>;
+        final rawRemote = remoteHistory['records'] as List<CommunicationRecord>;
+        final remoteRecords = _upgradeStaleCallRecords(rawRemote);
         // Merge with any local offline-only records that haven't synced yet
         final merged = _mergeRecords(remoteRecords, recordsNotifier.value);
         recordsNotifier.value = merged;
@@ -516,7 +532,7 @@ class CommunicationService {
         // Fallback: load from Firestore if backend is offline
         final firestoreRecords = await _fetchFromFirestore();
         if (firestoreRecords.isNotEmpty) {
-          final merged = _mergeRecords(firestoreRecords, recordsNotifier.value);
+          final merged = _mergeRecords(_upgradeStaleCallRecords(firestoreRecords), recordsNotifier.value);
           recordsNotifier.value = merged;
           await _saveLocalRecords(merged);
         }
@@ -653,6 +669,42 @@ class CommunicationService {
     }
   }
 
+  List<CommunicationRecord> _upgradeStaleCallRecords(List<CommunicationRecord> records) {
+    return records.map((r) {
+      if (!r.isCall || r.riskScore >= 41) return r;
+      final localCall = LocalCommunicationDetector.evaluateCallSync(
+        phoneNumber: r.senderIdentifier,
+        callerName: r.callerName,
+      );
+      if (localCall.riskScore > r.riskScore) {
+        final effectiveKnown = localCall.hasCarrierSpamLabel ? false : r.isKnownContact;
+        return CommunicationRecord(
+          recordId: r.recordId,
+          userId: r.userId,
+          communicationType: r.communicationType,
+          sourceApp: r.sourceApp,
+          senderIdentifier: r.senderIdentifier,
+          callerName: r.callerName,
+          messagePreview:
+              'Incoming call (${r.callStatus ?? 'incoming'}) • ${effectiveKnown == true ? 'Known contact' : 'Unknown caller'}',
+          timestamp: r.timestamp,
+          riskScore: localCall.riskScore,
+          classification: localCall.classification,
+          threatCategories: {...r.threatCategories, ...localCall.threatCategories}.toList(),
+          findings: {...r.findings, ...localCall.findings}.toList(),
+          explanation: localCall.explanation,
+          recommendedAction: localCall.recommendedAction,
+          analysisStatus: 'analyzed',
+          isKnownContact: effectiveKnown,
+          callStatus: r.callStatus,
+          spamReputation: localCall.spamReputation,
+          metadata: {...r.metadata, 'local_heuristic_upgrade': true},
+        );
+      }
+      return r;
+    }).toList();
+  }
+
   Future<void> _loadLocalRecords() async {
     try {
       final prefs = await SharedPreferences.getInstance();
@@ -660,10 +712,12 @@ class CommunicationService {
       if (raw == null || raw.isEmpty) return;
       final decoded = jsonDecode(raw);
       if (decoded is List) {
-        final items = decoded
-            .whereType<Map>()
-            .map((e) => CommunicationRecord.fromJson(Map<String, dynamic>.from(e)))
-            .toList();
+        final items = _upgradeStaleCallRecords(
+          decoded
+              .whereType<Map>()
+              .map((e) => CommunicationRecord.fromJson(Map<String, dynamic>.from(e)))
+              .toList(),
+        );
         items.sort((a, b) => b.timestamp.compareTo(a.timestamp));
         recordsNotifier.value = items;
         analyticsNotifier.value = computeAnalyticsLocally(items, period: _currentPeriod);

@@ -425,6 +425,30 @@ class CommunityRepository:
             "reputation": rep,
         }
 
+    @staticmethod
+    def _phone_lookup_variants(normalized_target: str) -> List[str]:
+        """Generate equivalent phone variants (+91..., 91..., 0..., raw 10-digit) for matching."""
+        cleaned = re.sub(r"[\s\-\(\)\.]", "", normalized_target.strip())
+        digits = re.sub(r"\D", "", cleaned)
+        variants: Set[str] = {normalized_target, cleaned}
+        if digits:
+            variants.add(digits)
+            variants.add(f"+{digits}")
+            if len(digits) == 10:
+                variants.add(f"0{digits}")
+                variants.add(f"91{digits}")
+                variants.add(f"+91{digits}")
+            elif digits.startswith("91") and len(digits) == 12:
+                nat = digits[2:]
+                variants.add(nat)
+                variants.add(f"0{nat}")
+            elif digits.startswith("0") and len(digits) == 11:
+                nat = digits[1:]
+                variants.add(nat)
+                variants.add(f"91{nat}")
+                variants.add(f"+91{nat}")
+        return [v for v in variants if v]
+
     def get_reputation(self, category: str, normalized_target: str) -> Dict[str, Any]:
         """
         Calculate transparent reputation from community reports:
@@ -436,25 +460,43 @@ class CommunityRepository:
         """
         cat = category.strip().lower()
 
-        query = """
-            SELECT
-                COUNT(id) as total_reports,
-                COUNT(DISTINCT reporter_hash) as distinct_reporters,
-                MAX(is_verified) as has_verified_threat,
-                MAX(created_at) as last_reported_at
-            FROM community_reports
-            WHERE category = ? AND target = ? AND status != 'REJECTED'
-        """
-
-        tags_query = """
-            SELECT tags_json FROM community_reports
-            WHERE category = ? AND target = ? AND status != 'REJECTED'
-        """
+        if cat == "phone":
+            variants = self._phone_lookup_variants(normalized_target)
+            placeholders = ", ".join(["?"] * len(variants))
+            query = f"""
+                SELECT
+                    COUNT(id) as total_reports,
+                    COUNT(DISTINCT reporter_hash) as distinct_reporters,
+                    MAX(is_verified) as has_verified_threat,
+                    MAX(created_at) as last_reported_at
+                FROM community_reports
+                WHERE category = ? AND target IN ({placeholders}) AND status != 'REJECTED'
+            """
+            tags_query = f"""
+                SELECT tags_json FROM community_reports
+                WHERE category = ? AND target IN ({placeholders}) AND status != 'REJECTED'
+            """
+            query_params: Tuple[Any, ...] = (cat, *variants)
+        else:
+            query = """
+                SELECT
+                    COUNT(id) as total_reports,
+                    COUNT(DISTINCT reporter_hash) as distinct_reporters,
+                    MAX(is_verified) as has_verified_threat,
+                    MAX(created_at) as last_reported_at
+                FROM community_reports
+                WHERE category = ? AND target = ? AND status != 'REJECTED'
+            """
+            tags_query = """
+                SELECT tags_json FROM community_reports
+                WHERE category = ? AND target = ? AND status != 'REJECTED'
+            """
+            query_params = (cat, normalized_target)
 
         with self._lock:
             with self._get_connection() as conn:
-                row = conn.execute(query, (cat, normalized_target)).fetchone()
-                tags_rows = conn.execute(tags_query, (cat, normalized_target)).fetchall()
+                row = conn.execute(query, query_params).fetchone()
+                tags_rows = conn.execute(tags_query, query_params).fetchall()
 
         total_reports = row["total_reports"] if row else 0
         distinct_reporters = row["distinct_reporters"] if row else 0

@@ -289,6 +289,18 @@ class MainActivity : FlutterActivity() {
                         launchSharedPayload = null
                         result.success(true)
                     }
+                    "inspectApkArchive" -> {
+                        val filePath = call.argument<String>("filePath")
+                        if (filePath.isNullOrBlank()) {
+                            result.success(null)
+                        } else {
+                            try {
+                                result.success(inspectApkArchiveNative(filePath))
+                            } catch (e: Exception) {
+                                result.error("APK_INSPECT_ERROR", e.message, null)
+                            }
+                        }
+                    }
                     else -> result.notImplemented()
                 }
             }
@@ -713,6 +725,13 @@ class MainActivity : FlutterActivity() {
             pendingCommPermissionType = null
 
             val allGranted = grantResults.isNotEmpty() && grantResults.all { it == PackageManager.PERMISSION_GRANTED }
+            val grantedType = pendingCommPermissionType ?: ""
+            if (allGranted) {
+                when (grantedType.lowercase()) {
+                    "sms" -> prefs.edit().putBoolean("comm_monitor_sms", true).apply()
+                    "call_log", "calls" -> prefs.edit().putBoolean("comm_monitor_calls", true).apply()
+                }
+            }
             pending?.success(
                 hashMapOf(
                     "granted" to allGranted,
@@ -862,17 +881,27 @@ class MainActivity : FlutterActivity() {
                     if (number.isEmpty()) continue
 
                     var callerName = if (nameIdx >= 0) c.getString(nameIdx)?.trim() else null
+                    val looksLikeCarrierSpam = !callerName.isNullOrEmpty() && (
+                        callerName.lowercase().contains("spam") ||
+                            callerName.lowercase().contains("scam") ||
+                            callerName.lowercase().contains("fraud") ||
+                            callerName.lowercase().contains("telemarket") ||
+                            callerName.lowercase().contains("telecaller") ||
+                            callerName.contains("🚫") ||
+                            callerName.contains("⚠️")
+                        )
                     var isKnownContact: Boolean? = null
                     if (canCheckContacts) {
                         val lookedUp = lookupContactDisplayName(number)
                         if (!lookedUp.isNullOrEmpty()) {
                             callerName = lookedUp
-                            isKnownContact = true
+                            isKnownContact = !looksLikeCarrierSpam
                         } else {
-                            isKnownContact = !callerName.isNullOrEmpty()
+                            // Never treat carrier CNAP / spam alert strings in CACHED_NAME as saved Contacts!
+                            isKnownContact = false
                         }
                     } else if (!callerName.isNullOrEmpty()) {
-                        isKnownContact = true
+                        isKnownContact = !looksLikeCarrierSpam
                     }
 
                     val dateMs = if (dateIdx >= 0) c.getLong(dateIdx) else System.currentTimeMillis()
@@ -932,5 +961,120 @@ class MainActivity : FlutterActivity() {
         } catch (_: Exception) {
             null
         }
+    }
+
+    /**
+     * Fast, zero-OOM native inspection of any .apk file on Android using PackageManager + ZipFile.
+     * Extracts package identity, SDK versions, permissions, signing state, DEX count, and base64 AndroidManifest.xml.
+     */
+    private fun inspectApkArchiveNative(filePath: String): Map<String, Any?> {
+        val file = java.io.File(filePath)
+        val pm = packageManager
+        val perms = mutableListOf<String>()
+        var pkgName = "unknown"
+        var appName = file.name.removeSuffix(".apk")
+        var versionName = "unknown"
+        var versionCode = "unknown"
+        var minSdk = 0
+        var targetSdk = 0
+        var isSigned = false
+
+        try {
+            val flags = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+                PackageManager.GET_PERMISSIONS or PackageManager.GET_SIGNING_CERTIFICATES
+            } else {
+                @Suppress("DEPRECATION")
+                PackageManager.GET_PERMISSIONS or PackageManager.GET_SIGNATURES
+            }
+            val pkgInfo = pm.getPackageArchiveInfo(filePath, flags)
+            if (pkgInfo != null) {
+                pkgName = pkgInfo.packageName ?: pkgName
+                versionName = pkgInfo.versionName ?: versionName
+                versionCode = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+                    pkgInfo.longVersionCode.toString()
+                } else {
+                    @Suppress("DEPRECATION")
+                    pkgInfo.versionCode.toString()
+                }
+                pkgInfo.requestedPermissions?.forEach { perms.add(it) }
+                val appInfo = pkgInfo.applicationInfo
+                if (appInfo != null) {
+                    appInfo.sourceDir = filePath
+                    appInfo.publicSourceDir = filePath
+                    try {
+                        val lbl = pm.getApplicationLabel(appInfo).toString()
+                        if (lbl.isNotBlank()) appName = lbl
+                    } catch (_: Exception) {}
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
+                        minSdk = appInfo.minSdkVersion
+                    }
+                    targetSdk = appInfo.targetSdkVersion
+                }
+                isSigned = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+                    pkgInfo.signingInfo != null
+                } else {
+                    @Suppress("DEPRECATION")
+                    !(pkgInfo.signatures.isNullOrEmpty())
+                }
+            }
+        } catch (_: Exception) {}
+
+        var fileCount = 0
+        var dexCount = 0
+        var hasNativeLibs = false
+        var manifestBase64: String? = null
+
+        try {
+            java.util.zip.ZipFile(file).use { zf ->
+                val entries = zf.entries()
+                while (entries.hasMoreElements()) {
+                    val entry = entries.nextElement()
+                    val name = entry.name
+                    fileCount++
+                    if (name.endsWith(".dex") && !name.contains("/")) dexCount++
+                    if (name.startsWith("lib/")) hasNativeLibs = true
+                    if (!isSigned && name.startsWith("META-INF/") &&
+                        (name.endsWith(".RSA", true) || name.endsWith(".DSA", true) || name.endsWith(".EC", true))
+                    ) {
+                        isSigned = true
+                    }
+                    if (name == "AndroidManifest.xml" && entry.size in 1..1_500_000) {
+                        val bytes = zf.getInputStream(entry).use { it.readBytes() }
+                        manifestBase64 = android.util.Base64.encodeToString(bytes, android.util.Base64.NO_WRAP)
+                    }
+                }
+            }
+        } catch (_: Exception) {}
+
+        if (!isSigned && file.exists() && file.length() > 64) {
+            try {
+                java.io.RandomAccessFile(file, "r").use { raf ->
+                    val tailLen = minOf(65536L, file.length()).toInt()
+                    raf.seek(file.length() - tailLen)
+                    val tail = ByteArray(tailLen)
+                    raf.readFully(tail)
+                    if (String(tail, Charsets.ISO_8859_1).contains("APK Sig Block 42")) {
+                        isSigned = true
+                    }
+                }
+            } catch (_: Exception) {}
+        }
+
+        return hashMapOf(
+            "filename" to file.name,
+            "fileSize" to file.length(),
+            "packageName" to pkgName,
+            "appName" to appName,
+            "versionName" to versionName,
+            "versionCode" to versionCode,
+            "minSdk" to minSdk,
+            "targetSdk" to targetSdk,
+            "permissions" to perms.distinct(),
+            "fileCount" to fileCount,
+            "dexCount" to dexCount,
+            "hasNativeLibs" to hasNativeLibs,
+            "isSigned" to isSigned,
+            "manifestBase64" to manifestBase64
+        )
     }
 }

@@ -1,6 +1,7 @@
 """CyberShield API - FastAPI Backend for cyber threat detection."""
 
 import asyncio
+import base64
 from datetime import datetime, timezone
 import os
 import re
@@ -1393,6 +1394,120 @@ async def analyze_apk(
     )
 
 
+class APKMetadataAnalyzeRequest(BaseModel):
+    filename: str = Field(..., min_length=1, max_length=255)
+    manifest_base64: Optional[str] = Field(None, description="Base64-encoded binary AndroidManifest.xml")
+    package_name: Optional[str] = Field(None, max_length=255)
+    app_name: Optional[str] = Field(None, max_length=255)
+    version_name: Optional[str] = Field(None, max_length=100)
+    version_code: Optional[str] = Field(None, max_length=100)
+    min_sdk: Optional[int] = Field(0)
+    target_sdk: Optional[int] = Field(0)
+    permissions: List[str] = Field(default_factory=list)
+    dex_count: int = Field(1, ge=0)
+    file_count: int = Field(0, ge=0)
+    has_native_libs: bool = Field(False)
+    is_signed: bool = Field(True)
+    dex_indicators: List[str] = Field(default_factory=list)
+
+
+@app.post(
+    "/api/v1/apk/analyze-metadata",
+    response_model=APKAnalysisResponse,
+    status_code=status.HTTP_200_OK,
+    summary="Analyze pre-extracted APK AndroidManifest metadata (fast path for large APKs)",
+    tags=["APK Security Analyzer"],
+)
+async def analyze_apk_metadata_endpoint(
+    request: APKMetadataAnalyzeRequest,
+    current_user: AuthenticatedUser = Depends(get_current_user),
+):
+    """
+    Analyzes pre-extracted AndroidManifest.xml and structural APK telemetry
+    (used when an APK exceeds cellular upload budgets or >50MB).
+    """
+    manifest_bytes = b""
+    if request.manifest_base64:
+        try:
+            manifest_bytes = base64.b64decode(request.manifest_base64, validate=False)
+        except Exception:
+            manifest_bytes = b""
+
+    def _run_meta_analysis() -> APKAnalysisResult:
+        res = apk_analyzer.analyze_manifest_metadata(
+            manifest_bytes=manifest_bytes,
+            filename=request.filename,
+            file_count=request.file_count,
+            dex_count=request.dex_count,
+            has_native_libs=request.has_native_libs,
+            is_signed=request.is_signed,
+            package_name=request.package_name,
+            app_name=request.app_name,
+            version_name=request.version_name,
+            version_code=request.version_code,
+            min_sdk=request.min_sdk,
+            target_sdk=request.target_sdk,
+            permissions=request.permissions,
+            dex_indicators=request.dex_indicators,
+        )
+        res.explanation = _apply_ai_enrichment(
+            module_name="APK Security Analyzer",
+            target=res.package_name or request.filename,
+            risk_score=res.risk_score,
+            classification=res.classification,
+            findings=res.findings,
+            explanation=res.explanation,
+            metadata=res.metadata,
+        )
+        return res
+
+    result: APKAnalysisResult = await asyncio.to_thread(_run_meta_analysis)
+    badge = "danger" if result.classification == "High Risk" else ("warning" if result.classification == "Suspicious" else "safe")
+    record_scan_event(
+        "APK",
+        request.filename,
+        f"Risk Score: {result.risk_score}/100 ({result.classification})",
+        badge,
+        risk_score=result.risk_score,
+        classification=result.classification,
+        user_id=current_user.uid,
+        details={
+            "package_name": result.package_name,
+            "app_name": result.app_name,
+            "permissions": result.permissions,
+            "dangerous_permissions": result.dangerous_permissions,
+            "combo_findings": result.combo_findings,
+            "findings": result.findings,
+            "explanation": result.explanation,
+            "recommendation": result.recommendation,
+        },
+    )
+    return APKAnalysisResponse(
+        status="inspected",
+        scan_type="apk",
+        filename=result.filename,
+        package_name=result.package_name,
+        app_name=result.app_name,
+        version_name=result.version_name,
+        version_code=result.version_code,
+        min_sdk=result.min_sdk,
+        target_sdk=result.target_sdk,
+        permissions=result.permissions,
+        dangerous_permissions=result.dangerous_permissions,
+        combo_findings=result.combo_findings,
+        timestamp=datetime.now(timezone.utc).isoformat(),
+        risk_score=result.risk_score,
+        classification=result.classification,
+        findings=result.findings,
+        detected_indicators=result.detected_indicators,
+        explanation=result.explanation,
+        finding_explanations=result.finding_explanations,
+        recommendation=result.recommendation,
+        metadata=result.metadata,
+        engine_status=result.engine_status,
+    )
+
+
 # ---------------------------------------------------------------------------
 # Permission Analyzer Endpoints
 # ---------------------------------------------------------------------------
@@ -1777,7 +1892,19 @@ def _analyze_phone_heuristics(
                 "Originates from a high-risk international premium-rate or Wangiri one-ring callback scam prefix."
             )
 
-    # 5. Synthetic / spoofed VoIP caller ID anomalies (5+ repeated digits or invalid length)
+    # 5. Indian bulk cloud-telephony / virtual commercial PRI dialer blocks (080-370x, 080-688x, etc.)
+    cloud_telephony_prefixes = (
+        "80370", "80371", "80688", "80689", "80690", "80458", "80459",
+        "79690", "79691", "79480", "22690", "22691", "12068",
+    )
+    if len(national) == 10 and national.startswith(cloud_telephony_prefixes):
+        score = max(score, 50)
+        tags.append("commercial_cloud_telephony_series")
+        reasons.append(
+            "Matches commercial cloud-telephony / automated bulk-dialer numbering prefix commonly associated with telemarketing and spam campaigns."
+        )
+
+    # 6. Synthetic / spoofed VoIP caller ID anomalies (5+ repeated digits or invalid length)
     if len(digits) < 7 or len(digits) > 15 or re.search(r"(\d)\1{4,}", digits):
         score = max(score, 65)
         tags.append("spoofed_voip_pattern")
@@ -1785,11 +1912,18 @@ def _analyze_phone_heuristics(
             "Abnormal or repetitive digit pattern consistent with spoofed VoIP / automated dialer caller IDs."
         )
 
-    # 6. Caller display name spam indicators
+    # 7. Caller display name & carrier CNAP spam indicators (e.g. 'Spam Alert From Jio', '🚫', 'Suspected Spam')
     if caller_name:
         low_name = caller_name.lower()
-        if any(k in low_name for k in ("spam", "scam", "fraud", "telemarket", "telecaller", "loan offer", "kyc", "lottery")):
-            score = max(score, 55)
+        if any(k in low_name for k in ("spam alert", "suspected spam", "likely spam", "verified spam", "🚫", "⚠️")) or (
+            "spam" in low_name and any(c in low_name for c in ("jio", "airtel", "vi ", "vodafone", "bsnl", "alert", "caller"))
+        ):
+            score = max(score, 85)
+            tags.append("carrier_spam_alert")
+            tags.append("suspicious_caller_label")
+            reasons.append(f"Carrier/Telecom Caller ID flagged '{caller_name}' as active spam.")
+        elif any(k in low_name for k in ("spam", "scam", "fraud", "telemarket", "telecaller", "loan offer", "kyc", "lottery", "robocall", "promotional", "amaze te")):
+            score = max(score, 65)
             tags.append("suspicious_caller_label")
             reasons.append(f"Caller label '{caller_name}' contains known spam/scam telemarketing indicators.")
 
@@ -3731,8 +3865,9 @@ async def ingest_communication_endpoint(
     spam_reputation: Optional[str] = None
     preview_text = ""
 
+    effective_is_known_contact = req.is_known_contact
     if comm_type == "call":
-        # Incoming call screening: caller reputation ONLY — never claims audio analysis
+        # Incoming call screening: caller reputation + telecom/carrier heuristics — never claims audio analysis
         try:
             norm_phone, display_phone = normalize_target("phone", raw_sender)
         except ValueError:
@@ -3741,7 +3876,7 @@ async def ingest_communication_endpoint(
             display_phone = norm_phone or raw_sender
 
         rep = community_repo.get_reputation("phone", norm_phone)
-        spam_score = int(rep.get("suspicion_score") or rep.get("crowd_suspicion_score") or 0)
+        community_score = int(rep.get("suspicion_score") or rep.get("crowd_suspicion_score") or 0)
         verified = bool(rep.get("is_verified_threat") or rep.get("verified_threat") or False)
         report_count = int(rep.get("total_reports") or rep.get("report_count") or 0)
         raw_tags = rep.get("evidence_tags", [])
@@ -3750,34 +3885,71 @@ async def ingest_communication_endpoint(
             for t in raw_tags
         ]
 
-        # Unknown callers are NOT assumed malicious; risk derives purely from verified/community spam evidence
+        heuristic_score, heuristic_tags, heuristic_reasons = _analyze_phone_heuristics(
+            raw_number=raw_sender,
+            norm_phone=norm_phone,
+            caller_name=req.caller_name,
+        )
+        for ht in heuristic_tags:
+            if ht not in evidence_tags:
+                evidence_tags.append(ht)
+
+        # Never treat a carrier-flagged spam caller ("Spam Alert From Jio") as a trusted known contact
+        if "carrier_spam_alert" in heuristic_tags or "suspicious_caller_label" in heuristic_tags:
+            effective_is_known_contact = False
+
+        combined_score = min(
+            100,
+            max(community_score, heuristic_score) + (15 if community_score > 0 and heuristic_score > 0 else 0),
+        )
+
         if verified:
-            risk_score = max(spam_score, 85)
+            risk_score = max(combined_score, 85)
             spam_reputation = "verified_spam"
             threat_categories = list(dict.fromkeys(evidence_tags or ["verified_spam_caller"]))
             findings.append(f"Verified scam/spam caller with {report_count} community report(s).")
+            findings.extend(heuristic_reasons)
             explanation = (
                 f"Caller reputation analysis flagged {display_phone} as a verified spam/fraud number "
                 f"({report_count} reports). Note: Caller reputation only — call audio is never analyzed."
             )
             recommended_action = "Silence or decline call. Never share OTPs or financial credentials."
-        elif spam_score >= 41 or report_count >= 2:
-            risk_score = min(80, max(spam_score, 45))
+        elif combined_score >= 61:
+            risk_score = combined_score
+            spam_reputation = "carrier_or_heuristic_spam" if heuristic_score >= 61 else "reported_suspicious"
+            threat_categories = list(dict.fromkeys(evidence_tags or ["high_risk_spam_caller"]))
+            if report_count > 0:
+                findings.append(f"Caller reported {report_count} time(s) by community members.")
+            findings.extend(heuristic_reasons)
+            explanation = (
+                f"Caller {display_phone} flagged as high-risk spam ({risk_score}% risk). "
+                + (" ".join(heuristic_reasons) if heuristic_reasons else "")
+                + " Note: Caller reputation only — call audio is never analyzed."
+            ).strip()
+            recommended_action = "Silence or reject call. Do not disclose OTPs, banking, or personal details."
+        elif combined_score >= 41 or report_count >= 2:
+            risk_score = min(80, max(combined_score, 45))
             spam_reputation = "reported_suspicious"
             threat_categories = list(dict.fromkeys(evidence_tags or ["reported_spam_caller"]))
-            findings.append(f"Caller reported {report_count} time(s) by community members.")
+            if report_count > 0:
+                findings.append(f"Caller reported {report_count} time(s) by community members.")
+            findings.extend(heuristic_reasons)
             explanation = (
-                f"Caller {display_phone} has {report_count} community spam report(s) "
-                f"(reputation score {risk_score}%). Note: Caller reputation only — call audio is never analyzed."
-            )
+                f"Caller {display_phone} displays commercial telemarketing or community spam indicators "
+                f"(reputation score {risk_score}%). "
+                + (" ".join(heuristic_reasons) if heuristic_reasons else "")
+                + " Note: Caller reputation only — call audio is never analyzed."
+            ).strip()
             recommended_action = "Exercise caution if answering. Verify caller identity independently."
-        elif spam_score > 0 or report_count == 1:
-            risk_score = min(40, max(spam_score, 25))
+        elif combined_score > 0 or report_count == 1:
+            risk_score = min(40, max(combined_score, 25))
             spam_reputation = "low_concern"
             threat_categories = list(dict.fromkeys(evidence_tags or ["single_community_report"]))
-            findings.append("Single unverified community report on file.")
+            if report_count > 0:
+                findings.append("Single unverified community report on file.")
+            findings.extend(heuristic_reasons)
             explanation = (
-                f"Caller {display_phone} has limited unverified report history ({risk_score}%). "
+                f"Caller {display_phone} has minor warning or limited report history ({risk_score}%). "
                 "Note: Caller reputation only — call audio is never analyzed."
             )
             recommended_action = "Use normal caution."
@@ -3785,7 +3957,7 @@ async def ingest_communication_endpoint(
             risk_score = 0
             spam_reputation = "clean"
             findings.append("No spam reports found in CyberShield community threat intelligence.")
-            if req.is_known_contact is False:
+            if effective_is_known_contact is False:
                 findings.append("Caller is not in device contacts (unknown callers are not treated as malicious).")
             explanation = (
                 f"No spam or fraud reputation found for {display_phone}. "
@@ -3795,7 +3967,7 @@ async def ingest_communication_endpoint(
 
         preview_text = (
             f"Incoming call ({req.call_status or 'incoming'}) • "
-            f"{'Known contact' if req.is_known_contact else ('Unknown caller' if req.is_known_contact is False else 'Caller')}"
+            f"{'Known contact' if effective_is_known_contact else ('Unknown caller' if effective_is_known_contact is False else 'Caller')}"
         )
 
     elif comm_type == "email":
@@ -3897,7 +4069,7 @@ async def ingest_communication_endpoint(
         explanation=explanation,
         recommended_action=recommended_action,
         analysis_status=analysis_status,
-        is_known_contact=req.is_known_contact,
+        is_known_contact=effective_is_known_contact,
         call_status=req.call_status,
         spam_reputation=spam_reputation,
         metadata=extra_meta,

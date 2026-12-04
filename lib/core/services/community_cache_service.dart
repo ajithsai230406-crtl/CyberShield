@@ -42,24 +42,46 @@ class CommunityCacheService {
     if (raw == null) return null;
     try {
       final cache = jsonDecode(raw) as Map<String, dynamic>;
-      final norm = _normalizePhone(phone);
-      final val = cache[norm];
-      if (val == null) return null;
-      return val as bool;
+      for (final variant in _phoneVariants(phone)) {
+        if (cache.containsKey(variant) && cache[variant] != null) {
+          return cache[variant] as bool;
+        }
+      }
+      return null;
     } catch (_) {
       return null;
     }
   }
 
-  /// Cache a phone number's confirmed threat status.
+  /// Cache a phone number's confirmed threat status across normalized phone variants.
   Future<void> cachePhone(String phone, bool isConfirmed) async {
     final prefs = await SharedPreferences.getInstance();
     final raw = prefs.getString(_prefKeyCache);
     final cache = raw != null
         ? (jsonDecode(raw) as Map<String, dynamic>)
         : <String, dynamic>{};
-    cache[_normalizePhone(phone)] = isConfirmed;
+    for (final variant in _phoneVariants(phone)) {
+      cache[variant] = isConfirmed;
+    }
     await prefs.setString(_prefKeyCache, jsonEncode(cache));
+  }
+
+  List<String> _phoneVariants(String phone) {
+    final norm = _normalizePhone(phone);
+    final digits = phone.replaceAll(RegExp(r'\D'), '');
+    final variants = <String>{norm};
+    if (digits.isNotEmpty) {
+      variants.add(digits);
+      variants.add('+$digits');
+      if (digits.length >= 10) {
+        final last10 = digits.substring(digits.length - 10);
+        variants.add(last10);
+        variants.add('0$last10');
+        variants.add('91$last10');
+        variants.add('+91$last10');
+      }
+    }
+    return variants.where((e) => e.isNotEmpty).toList();
   }
 
   /// Bulk-synchronize confirmed threats from threat-updates feed.

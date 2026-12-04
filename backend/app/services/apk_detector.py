@@ -8,6 +8,13 @@ from dataclasses import dataclass, field
 from typing import Any, Dict, List
 
 
+from app.services.axml_parser import (
+    extract_permissions_dual_encoding,
+    inspect_apk_archive_signals,
+    parse_axml_manifest,
+)
+
+
 # ---------------------------------------------------------------------------
 # Known dangerous permissions with risk weights and explanations
 # ---------------------------------------------------------------------------
@@ -295,9 +302,9 @@ class APKAnalysisResult:
 
 
 class APKSecurityAnalyzer:
-    """Static APK metadata inspector using pyaxmlparser and stdlib zipfile."""
+    """Static APK metadata & binary AXML inspector using pure-Python parser and optional pyaxmlparser."""
 
-    MAX_SIZE_BYTES: int = 52_428_800  # 50 MB
+    MAX_SIZE_BYTES: int = 157_286_400  # 150 MB
 
     # ------------------------------------------------------------------
     # Public API
@@ -308,11 +315,53 @@ class APKSecurityAnalyzer:
         # Step 1: validate ZIP structure
         self._validate_zip(apk_bytes, filename)
 
-        # Step 2: Parse manifest via pyaxmlparser
+        # Step 2: Parse manifest via native binary AXML parser + optional pyaxmlparser
         parsed = self._parse_manifest(apk_bytes, filename)
 
         # Step 3: Score and classify
         return self._score(parsed, filename, apk_bytes)
+
+    def analyze_manifest_metadata(
+        self,
+        manifest_bytes: bytes,
+        filename: str,
+        *,
+        file_count: int = 0,
+        dex_count: int = 1,
+        has_native_libs: bool = False,
+        is_signed: bool = True,
+        package_name: Optional[str] = None,
+        app_name: Optional[str] = None,
+        version_name: Optional[str] = None,
+        version_code: Optional[str] = None,
+        min_sdk: Optional[int] = None,
+        target_sdk: Optional[int] = None,
+        permissions: Optional[List[str]] = None,
+        dex_indicators: Optional[List[str]] = None,
+    ) -> APKAnalysisResult:
+        """Analyze pre-extracted manifest bytes & metadata (for large >50MB APKs)."""
+        axml = parse_axml_manifest(manifest_bytes) if manifest_bytes else {}
+        merged_perms = list(dict.fromkeys((permissions or []) + (axml.get("permissions") or [])))
+        meta: Dict[str, Any] = {
+            "package_name": package_name or axml.get("package_name") or "unknown",
+            "app_name": app_name or axml.get("app_name") or filename.removesuffix(".apk"),
+            "version_name": version_name or axml.get("version_name") or "unknown",
+            "version_code": version_code or axml.get("version_code") or "unknown",
+            "min_sdk": min_sdk if (min_sdk and min_sdk > 0) else (axml.get("min_sdk") or 0),
+            "target_sdk": target_sdk if (target_sdk and target_sdk > 0) else (axml.get("target_sdk") or 0),
+            "permissions": merged_perms,
+            "dex_count": dex_count,
+            "has_native_libs": has_native_libs,
+            "file_count": file_count,
+            "parse_error": None,
+            "is_binary_axml": bool(axml.get("is_binary_axml", True)),
+            "debuggable": bool(axml.get("debuggable", False)),
+            "uses_cleartext_traffic": bool(axml.get("uses_cleartext_traffic", False)),
+            "has_accessibility_service": bool(axml.get("has_accessibility_service", False)),
+            "has_signature": is_signed,
+            "dex_indicators": dex_indicators or [],
+        }
+        return self._score(meta, filename, manifest_bytes or b"")
 
     # ------------------------------------------------------------------
     # Internal helpers
@@ -332,7 +381,7 @@ class APKSecurityAnalyzer:
                 )
 
     def _parse_manifest(self, apk_bytes: bytes, filename: str) -> Dict[str, Any]:
-        """Parse AndroidManifest.xml via pyaxmlparser; fall back gracefully."""
+        """Parse AndroidManifest.xml via pure-Python binary AXML parser with pyaxmlparser enrichment."""
         meta: Dict[str, Any] = {
             "package_name": "unknown",
             "app_name": filename.removesuffix(".apk"),
@@ -345,9 +394,16 @@ class APKSecurityAnalyzer:
             "has_native_libs": False,
             "file_count": 0,
             "parse_error": None,
+            "is_binary_axml": False,
+            "debuggable": False,
+            "uses_cleartext_traffic": False,
+            "has_accessibility_service": False,
+            "has_signature": True,
+            "dex_indicators": [],
         }
 
-        # Count files in the ZIP
+        manifest_bytes = b""
+        # Count files in the ZIP and extract AndroidManifest.xml
         try:
             with zipfile.ZipFile(io.BytesIO(apk_bytes)) as zf:
                 names = zf.namelist()
@@ -356,53 +412,83 @@ class APKSecurityAnalyzer:
                     1 for n in names if n.endswith(".dex") and "/" not in n
                 )
                 meta["has_native_libs"] = any(n.startswith("lib/") for n in names)
+                if "AndroidManifest.xml" in names:
+                    manifest_bytes = zf.read("AndroidManifest.xml")
         except Exception:
             pass
 
-        # Try pyaxmlparser
+        # 1. Pure-Python binary AXML + dual UTF-8/UTF-16LE parsing (dependency-free)
+        if manifest_bytes:
+            axml = parse_axml_manifest(manifest_bytes)
+            meta["is_binary_axml"] = bool(axml.get("is_binary_axml", False))
+            if axml.get("package_name"):
+                meta["package_name"] = axml["package_name"]
+            if axml.get("app_name"):
+                meta["app_name"] = axml["app_name"]
+            if axml.get("version_name"):
+                meta["version_name"] = axml["version_name"]
+            if axml.get("version_code"):
+                meta["version_code"] = str(axml["version_code"])
+            if axml.get("min_sdk"):
+                meta["min_sdk"] = int(axml["min_sdk"])
+            if axml.get("target_sdk"):
+                meta["target_sdk"] = int(axml["target_sdk"])
+            if axml.get("permissions"):
+                meta["permissions"] = list(axml["permissions"])
+            meta["debuggable"] = bool(axml.get("debuggable", False))
+            meta["uses_cleartext_traffic"] = bool(axml.get("uses_cleartext_traffic", False))
+            meta["has_accessibility_service"] = bool(axml.get("has_accessibility_service", False))
+
+        # 2. Optional pyaxmlparser enrichment if installed (for resolved resource labels)
         try:
             import contextlib
             from pyaxmlparser import APK  # type: ignore[import]
 
             with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
                 apk = APK(apk_bytes, raw=True)
-                meta["package_name"] = apk.get_package() or "unknown"
-                meta["app_name"] = apk.get_app_name() or meta["app_name"]
-                meta["version_name"] = apk.get_androidversion_name() or "unknown"
-                meta["version_code"] = str(apk.get_androidversion_code() or "unknown")
-                meta["permissions"] = list(apk.get_permissions() or [])
+                if meta["package_name"] == "unknown" and apk.get_package():
+                    meta["package_name"] = apk.get_package()
+                if apk.get_app_name():
+                    meta["app_name"] = apk.get_app_name()
+                if meta["version_name"] == "unknown" and apk.get_androidversion_name():
+                    meta["version_name"] = apk.get_androidversion_name()
+                if meta["version_code"] == "unknown" and apk.get_androidversion_code():
+                    meta["version_code"] = str(apk.get_androidversion_code())
+                py_perms = list(apk.get_permissions() or [])
+                if py_perms:
+                    meta["permissions"] = list(dict.fromkeys(meta["permissions"] + py_perms))
 
-                # SDK versions
-                min_sdk_raw = apk.get_min_sdk_version()
-                target_sdk_raw = apk.get_target_sdk_version()
-                meta["min_sdk"] = int(min_sdk_raw) if min_sdk_raw else 0
-                meta["target_sdk"] = int(target_sdk_raw) if target_sdk_raw else 0
-
+                if meta["min_sdk"] == 0 and apk.get_min_sdk_version():
+                    meta["min_sdk"] = int(apk.get_min_sdk_version())
+                if meta["target_sdk"] == 0 and apk.get_target_sdk_version():
+                    meta["target_sdk"] = int(apk.get_target_sdk_version())
         except Exception as exc:
-            meta["parse_error"] = str(exc)
-            # Fallback: extract permissions from raw bytes via regex
+            if not meta["is_binary_axml"] and not meta["permissions"]:
+                meta["parse_error"] = str(exc)
+
+        # 3. Guarantee dual-encoding fallback permissions extraction
+        if not meta["permissions"]:
             meta["permissions"] = self._extract_permissions_raw(apk_bytes)
+
+        # 4. Inspect signing block & DEX API indicators for compiled APKs
+        archive_signals = inspect_apk_archive_signals(apk_bytes)
+        if meta["is_binary_axml"]:
+            meta["has_signature"] = bool(
+                archive_signals.get("has_v1_signature") or archive_signals.get("has_v2_signature_block")
+            )
+        meta["dex_indicators"] = list(archive_signals.get("dex_indicators") or [])
 
         return meta
 
     @staticmethod
     def _extract_permissions_raw(apk_bytes: bytes) -> List[str]:
-        """Best-effort permission extraction from raw binary AXML bytes."""
-        import re
-
-        pattern = re.compile(
-            rb"android\.permission\.([A-Z_]{2,50})",
-            re.IGNORECASE,
-        )
-        raw_perms: set[str] = set()
+        """Extract permissions from both UTF-8 and UTF-16LE AXML manifest bytes."""
         with zipfile.ZipFile(io.BytesIO(apk_bytes)) as zf:
             try:
                 manifest_bytes = zf.read("AndroidManifest.xml")
-                for m in pattern.finditer(manifest_bytes):
-                    raw_perms.add("android.permission." + m.group(1).decode("utf-8", errors="replace"))
+                return extract_permissions_dual_encoding(manifest_bytes)
             except Exception:
-                pass
-        return list(raw_perms)
+                return []
 
     def _score(
         self,
@@ -470,6 +556,57 @@ class APKSecurityAnalyzer:
                 }
             )
 
+        # --- manifest flags & signing security checks ---
+        if meta.get("is_binary_axml") and not meta.get("has_signature", True):
+            raw_score += 20
+            findings.append("APK archive lacks valid v1/v2/v3 cryptographic signature.")
+            indicators.append("UNSIGNED_APK")
+            finding_explanations.append(
+                {
+                    "indicator": "Unsigned / Tampered APK",
+                    "category": "Package Integrity",
+                    "explanation": "Legitimate Android applications must be cryptographically signed. Unsigned APKs may have been tampered with.",
+                }
+            )
+
+        if meta.get("debuggable"):
+            raw_score += 15
+            findings.append("Application has android:debuggable='true' enabled in AndroidManifest.")
+            indicators.append("DEBUGGABLE_ENABLED")
+            finding_explanations.append(
+                {
+                    "indicator": "Debuggable Flag Enabled",
+                    "category": "Build Security",
+                    "explanation": "Debuggable production APKs allow attackers to inspect memory and attach debuggers via ADB.",
+                }
+            )
+
+        if meta.get("uses_cleartext_traffic"):
+            raw_score += 10
+            findings.append("Application permits unencrypted HTTP cleartext network traffic.")
+            indicators.append("CLEARTEXT_TRAFFIC")
+            finding_explanations.append(
+                {
+                    "indicator": "Cleartext HTTP Traffic Permitted",
+                    "category": "Network Security",
+                    "explanation": "Allows unencrypted HTTP connections vulnerable to interception or MitM tampering.",
+                }
+            )
+
+        if meta.get("has_accessibility_service"):
+            raw_score += 15
+            findings.append("Declares an Android Accessibility Service component in manifest.")
+            indicators.append("ACCESSIBILITY_SERVICE_COMPONENT")
+
+        # --- DEX code API indicators ---
+        dex_indicators: List[str] = meta.get("dex_indicators") or []
+        high_risk_dex_terms = ("DexClassLoader", "SmsManager", "Runtime.exec", "AccessibilityService")
+        for dex_ind in dex_indicators:
+            if any(term in dex_ind for term in high_risk_dex_terms):
+                raw_score += 8
+                findings.append(f"DEX Bytecode Indicator: {dex_ind}")
+                indicators.append(dex_ind.split("(")[-1].rstrip(")"))
+
         # --- multiple DEX files (obfuscation hint) ---
         dex_count: int = meta.get("dex_count", 0)
         if dex_count > 2:
@@ -482,8 +619,8 @@ class APKSecurityAnalyzer:
         # --- parse error note ---
         if meta.get("parse_error"):
             findings.append(
-                "AndroidManifest.xml could not be fully parsed - "
-                "some metadata may be incomplete."
+                "AndroidManifest.xml was inspected using lightweight structural recovery - "
+                "some label metadata may be incomplete."
             )
 
         # Clamp score

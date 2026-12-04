@@ -77,19 +77,31 @@ class SMSThreatDetector:
             ),
         ]
 
-        # Fake Bank / KYC / Account Alert Patterns
+        # Fake Bank / KYC / Account Alert / Utility / Telecom Scam Patterns
         self.kyc_bank_patterns: List[Tuple[re.Pattern, str, int, str]] = [
             (
-                re.compile(r"\b((?:kyc|pan|aadhaar)\s+(?:pending|expired|verification|update|incomplete)|(?:pending|update|incomplete)\s+(?:your\s+)?(?:kyc|pan|aadhaar)|pan\s+card\s+(?:[a-z]+\s+)?(?:blocked|linked|unlinked))\b", re.I),
+                re.compile(r"\b((?:kyc|pan|aadhaar)\s+(?:pending|expired|verification|update|incomplete|suspended)|(?:pending|update|incomplete)\s+(?:your\s+)?(?:kyc|pan|aadhaar)|pan\s+card\s+(?:[a-z]+\s+)?(?:blocked|linked|unlinked))\b", re.I),
                 "Unsolicited KYC or identity verification alert detected",
                 35,
                 "Fraudsters impersonate banks demanding urgent KYC/PAN renewal via unverified portals to steal identity documents.",
             ),
             (
-                re.compile(r"\b(bank\s+account\s+(?:[a-z]+\s+){0,3}(?:blocked|suspended|frozen|debited)|debit\s+card\s+(?:[a-z]+\s+){0,3}(?:blocked|expired|restricted)|credit\s+card\s+(?:[a-z]+\s+){0,3}(?:blocked|suspended)|unauthorized\s+(?:transaction|access|charge|withdrawal|login))\b", re.I),
-                "Fabricated banking alert or unauthorized access warning detected",
+                re.compile(r"\b(bank\s+account\s+(?:[a-z]+\s+){0,3}(?:blocked|suspended|frozen|debited)|debit\s+card\s+(?:[a-z]+\s+){0,3}(?:blocked|expired|restricted)|credit\s+card\s+(?:[a-z]+\s+){0,3}(?:blocked|suspended|limit)|unauthorized\s+(?:transaction|access|charge|withdrawal|login)|reward\s+points?\s+(?:expir(?:ing|e)|redeem)|redeem\s+(?:your\s+)?points)\b", re.I),
+                "Fabricated banking alert, reward expiry, or unauthorized access warning detected",
                 30,
-                "Fake alerts regarding card blocking or unauthorized access trick users into logging into cloned credential-harvesting portals.",
+                "Fake alerts regarding card blocking, reward point expiration, or unauthorized access trick users into cloned portals.",
+            ),
+            (
+                re.compile(r"\b(electricity\s+(?:power|supply|connection|bill)\s+(?:will\s+be\s+)?(?:disconnected|cut|not\s+updated)|sim\s+(?:card\s+)?(?:will\s+be\s+)?(?:blocked|deactivated|suspended)|e-?challan|traffic\s+challan|fastag\s+(?:blocked|kyc|suspended)|pm\s+kisan|epfo\s+(?:kyc|claim))\b", re.I),
+                "Utility disconnection, SIM deactivation, or government service scam lure detected",
+                35,
+                "Attackers send fake electricity cutoff, SIM deactivation, Fastag, or e-Challan warnings urging immediate callback or link click.",
+            ),
+            (
+                re.compile(r"\b(pre-?approved\s+loan|instant\s+(?:personal\s+)?loan|loan\s+(?:approved|sanctioned|disbursed)|rummy|teen\s+patti|bonus\s+cash|welcome\s+bonus|free\s+spin|work\s+from\s+home|part-?time\s+job|earn\s+(?:rs\.?|inr|\$)?\s*\d+\s*daily|upi\s+(?:collect|mandate|pin))\b", re.I),
+                "Unsolicited loan, gambling/betting, job scam, or UPI fraud lure detected",
+                30,
+                "Unsolicited SMS spam promoting instant loans, betting apps, part-time job offers, or UPI collect requests frequently leads to financial fraud.",
             ),
         ]
 
@@ -134,7 +146,7 @@ class SMSThreatDetector:
                 "Scammers spoof tax authorities claiming a refund is pending or a tax audit requires immediate payment.",
             ),
             (
-                re.compile(r"\b(fedex|usps|ups|dhl|india\s+post|royal\s+mail)\b(?=.*?\b(?:delivery\s+failed|package\s+(?:detained|on\s+hold)|update\s+(?:address|delivery)|customs\s+duty)\b)", re.I),
+                re.compile(r"\b(fedex|usps|ups|dhl|india\s+post|bluedart|delhivery|dtdc|ekart|royal\s+mail)\b(?=.*?\b(?:delivery\s+failed|package\s+(?:detained|on\s+hold|pending)|update\s+(?:address|delivery)|customs\s+duty|incomplete\s+address)\b)", re.I),
                 "Postal / package courier delivery failure impersonation detected",
                 30,
                 "Fake delivery notifications ask for small fee payments or address confirmation via phishing links.",
@@ -248,12 +260,16 @@ class SMSThreatDetector:
                     )
                 )
 
-        # 6. Extract and Deep-Inspect Embedded URLs
-        embedded_urls = re.findall(r"https?://[^\s]+|[a-zA-Z0-9.\-]+\.[a-zA-Z]{2,6}/[^\s]*", text)
+        # 6. Extract and Deep-Inspect Embedded URLs (including schemeless shorteners & high-risk TLDs)
+        embedded_urls = re.findall(
+            r"https?://[^\s]+|(?:www\.)?[a-zA-Z0-9.\-]+\.(?:ly|gd|gy|me|co|top|xyz|tk|ml|ga|cf|gq|ru|pw|cc|vip|click|work|in|com|org|net)(?:/[^\s]*)?",
+            text,
+            re.IGNORECASE,
+        )
         cleaned_urls: List[str] = []
         for raw_url in embedded_urls:
             candidate = raw_url.strip(".,;:)'\"")
-            if "." in candidate and len(candidate) > 4:
+            if "." in candidate and len(candidate) > 4 and "@" not in candidate and candidate not in cleaned_urls:
                 cleaned_urls.append(candidate)
 
         for url_str in cleaned_urls:

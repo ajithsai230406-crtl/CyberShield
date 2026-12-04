@@ -8,6 +8,11 @@ import zipfile
 from dataclasses import dataclass, field
 from typing import Any, Dict, List, Optional, Set
 
+from app.services.axml_parser import (
+    extract_permissions_dual_encoding,
+    parse_axml_manifest,
+)
+
 
 # ---------------------------------------------------------------------------
 # Comprehensive Android Permission Knowledge Base
@@ -411,7 +416,7 @@ class PermissionAnalysisResult:
 class PermissionAnalyzer:
     """Evaluates Android permissions, dangerous combinations, and assigns risk scores."""
 
-    MAX_FILE_SIZE: int = 52_428_800  # 50 MB
+    MAX_FILE_SIZE: int = 157_286_400  # 150 MB
 
     def analyze_apk_bytes(self, apk_bytes: bytes, filename: str) -> PermissionAnalysisResult:
         """Analyze an APK archive by extracting AndroidManifest.xml and scoring its permissions."""
@@ -474,7 +479,7 @@ class PermissionAnalyzer:
                 raise ValueError("The archive does not contain AndroidManifest.xml and is not a valid APK.")
 
     def _extract_manifest_metadata(self, apk_bytes: bytes, filename: str) -> Dict[str, Any]:
-        """Extract package details and permissions using pyaxmlparser with binary fallback."""
+        """Extract package details and permissions using pure-Python AXML parser with pyaxmlparser enrichment."""
         meta: Dict[str, Any] = {
             "app_name": filename.removesuffix(".apk").replace("_", " ").title(),
             "package_name": "unknown.package",
@@ -486,40 +491,62 @@ class PermissionAnalyzer:
             "parse_error": None,
         }
 
-        # Attempt pyaxmlparser parsing
+        try:
+            with zipfile.ZipFile(io.BytesIO(apk_bytes)) as zf:
+                if "AndroidManifest.xml" in zf.namelist():
+                    axml = parse_axml_manifest(zf.read("AndroidManifest.xml"))
+                    if axml.get("package_name"):
+                        meta["package_name"] = axml["package_name"]
+                    if axml.get("app_name"):
+                        meta["app_name"] = axml["app_name"]
+                    if axml.get("version_name"):
+                        meta["version_name"] = axml["version_name"]
+                    if axml.get("version_code"):
+                        meta["version_code"] = str(axml["version_code"])
+                    if axml.get("min_sdk"):
+                        meta["min_sdk"] = int(axml["min_sdk"])
+                    if axml.get("target_sdk"):
+                        meta["target_sdk"] = int(axml["target_sdk"])
+                    if axml.get("permissions"):
+                        meta["permissions"] = list(axml["permissions"])
+        except Exception:
+            pass
+
+        # Attempt pyaxmlparser enrichment if installed
         try:
             import contextlib
             from pyaxmlparser import APK  # type: ignore[import]
 
             with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
                 apk = APK(apk_bytes, raw=True)
-                if apk.get_package():
+                if meta["package_name"] == "unknown.package" and apk.get_package():
                     meta["package_name"] = apk.get_package()
                 if apk.get_app_name():
                     meta["app_name"] = apk.get_app_name()
-                if apk.get_androidversion_name():
+                if meta["version_name"] == "1.0" and apk.get_androidversion_name():
                     meta["version_name"] = apk.get_androidversion_name()
-                if apk.get_androidversion_code():
+                if meta["version_code"] == "1" and apk.get_androidversion_code():
                     meta["version_code"] = str(apk.get_androidversion_code())
                 if apk.get_permissions():
-                    meta["permissions"] = list(apk.get_permissions())
+                    meta["permissions"] = list(dict.fromkeys(meta["permissions"] + list(apk.get_permissions())))
 
                 min_sdk_raw = apk.get_min_sdk_version()
                 target_sdk_raw = apk.get_target_sdk_version()
-                if min_sdk_raw:
+                if meta["min_sdk"] == 0 and min_sdk_raw:
                     try:
                         meta["min_sdk"] = int(min_sdk_raw)
                     except (ValueError, TypeError):
                         pass
-                if target_sdk_raw:
+                if meta["target_sdk"] == 0 and target_sdk_raw:
                     try:
                         meta["target_sdk"] = int(target_sdk_raw)
                     except (ValueError, TypeError):
                         pass
         except Exception as exc:
-            meta["parse_error"] = str(exc)
+            if not meta["permissions"]:
+                meta["parse_error"] = str(exc)
 
-        # Fallback regex extraction if permissions list is empty
+        # Fallback dual-encoding regex extraction if permissions list is empty
         if not meta["permissions"]:
             meta["permissions"] = self._extract_permissions_raw_regex(apk_bytes)
 
@@ -527,18 +554,13 @@ class PermissionAnalyzer:
 
     @staticmethod
     def _extract_permissions_raw_regex(apk_bytes: bytes) -> List[str]:
-        """Regex-based extraction from binary AndroidManifest.xml."""
-        pattern = re.compile(rb"android\.permission\.([A-Z_]{2,60})", re.IGNORECASE)
-        perms: Set[str] = set()
+        """Dual UTF-8 / UTF-16LE extraction from binary AndroidManifest.xml."""
         try:
             with zipfile.ZipFile(io.BytesIO(apk_bytes)) as zf:
                 manifest_bytes = zf.read("AndroidManifest.xml")
-                for match in pattern.finditer(manifest_bytes):
-                    suffix = match.group(1).decode("utf-8", errors="replace")
-                    perms.add(f"android.permission.{suffix}")
+                return extract_permissions_dual_encoding(manifest_bytes)
         except Exception:
-            pass
-        return sorted(list(perms))
+            return []
 
     # -----------------------------------------------------------------------
     # Risk Scoring & Classification

@@ -249,11 +249,60 @@ class CommunicationRepository:
                     "SELECT * FROM communication_history WHERE user_id = ? AND dedup_hash = ?",
                     (user_id, dedup_hash),
                 ).fetchone()
+                known_int = None if is_known_contact is None else (1 if is_known_contact else 0)
+                clamped_score = int(max(0, min(100, risk_score)))
                 if existing is not None:
+                    old_score = int(existing["risk_score"] or 0)
+                    old_status = existing["analysis_status"] or "analyzed"
+                    old_known = existing["is_known_contact"]
+                    should_upgrade = (
+                        (old_status != "analyzed" and analysis_status == "analyzed")
+                        or (clamped_score > old_score)
+                        or (old_known == 1 and known_int == 0)
+                    )
+                    if should_upgrade:
+                        conn.execute(
+                            """
+                            UPDATE communication_history
+                            SET caller_name = COALESCE(?, caller_name),
+                                risk_score = ?,
+                                classification = ?,
+                                threat_categories_json = ?,
+                                findings_json = ?,
+                                explanation = ?,
+                                recommended_action = ?,
+                                analysis_status = ?,
+                                is_known_contact = ?,
+                                call_status = COALESCE(?, call_status),
+                                spam_reputation = ?,
+                                metadata_json = ?
+                            WHERE id = ?
+                            """,
+                            (
+                                caller_name,
+                                clamped_score,
+                                classification,
+                                json.dumps(threat_categories),
+                                json.dumps(findings),
+                                explanation,
+                                recommended_action,
+                                analysis_status,
+                                known_int,
+                                call_status,
+                                spam_reputation,
+                                json.dumps(metadata or {}),
+                                existing["id"],
+                            ),
+                        )
+                        conn.commit()
+                        updated = conn.execute(
+                            "SELECT * FROM communication_history WHERE id = ?",
+                            (existing["id"],),
+                        ).fetchone()
+                        return self._row_to_dict(updated), False
                     return self._row_to_dict(existing), True
 
                 record_id = f"comm-{uuid.uuid4().hex[:16]}"
-                known_int = None if is_known_contact is None else (1 if is_known_contact else 0)
                 conn.execute(
                     """
                     INSERT INTO communication_history (
@@ -275,7 +324,7 @@ class CommunicationRepository:
                         caller_name,
                         message_preview,
                         ts,
-                        int(max(0, min(100, risk_score))),
+                        clamped_score,
                         classification,
                         json.dumps(threat_categories),
                         json.dumps(findings),

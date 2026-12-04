@@ -55,9 +55,36 @@ class CyberShieldCallStateReceiver : BroadcastReceiver() {
 
         /**
          * Quick local heuristic check for known spam caller patterns
-         * (TRAI 140 / 1600 telemarketing series, toll-free outbound spoofing).
+         * (Carrier CNAP spam alerts, TRAI 140 / 1600 telemarketing, commercial cloud telephony,
+         *  toll-free outbound spoofing, Wangiri international prefixes, synthetic VoIP).
          */
-        fun evaluatePhoneHeuristic(rawNumber: String): Pair<Int, String?> {
+        fun evaluatePhoneHeuristic(rawNumber: String, callerName: String? = null): Pair<Int, String?> {
+            // 1. Check Carrier CNAP / Dialer spam label first (e.g. "🚫 Spam Alert From Jio")
+            if (!callerName.isNullOrBlank()) {
+                val lowName = callerName.lowercase()
+                if (lowName.contains("spam alert") ||
+                    lowName.contains("suspected spam") ||
+                    lowName.contains("likely spam") ||
+                    lowName.contains("verified spam") ||
+                    lowName.contains("🚫") ||
+                    lowName.contains("⚠️") ||
+                    (lowName.contains("spam") && (lowName.contains("jio") || lowName.contains("airtel") || lowName.contains("alert") || lowName.contains("caller")))
+                ) {
+                    return Pair(85, "Carrier/Telecom Caller ID flagged '$callerName' as spam.")
+                }
+                if (lowName.contains("spam") ||
+                    lowName.contains("scam") ||
+                    lowName.contains("fraud") ||
+                    lowName.contains("telemarket") ||
+                    lowName.contains("telecaller") ||
+                    lowName.contains("loan offer") ||
+                    lowName.contains("robocall") ||
+                    lowName.contains("amaze te")
+                ) {
+                    return Pair(65, "Caller label '$callerName' contains telemarketing/spam indicators.")
+                }
+            }
+
             val digits = rawNumber.replace(Regex("[^0-9]"), "")
             var national = digits
             if (digits.startsWith("91") && digits.length >= 11) {
@@ -73,9 +100,61 @@ class CyberShieldCallStateReceiver : BroadcastReceiver() {
                 return Pair(65, "Matches Indian TRAI 160/1600 automated tele-calling/commercial series.")
             }
             if ((national.startsWith("1800") || national.startsWith("1860")) && national.length >= 10) {
-                return Pair(45, "Toll-free prefix appearing as outbound caller ID (vishing/spoof risk).")
+                return Pair(50, "Toll-free prefix appearing as outbound caller ID (vishing/spoof risk).")
+            }
+            val cloudPrefixes = listOf(
+                "80370", "80371", "80688", "80689", "80690", "80458", "80459",
+                "79690", "79691", "79480", "22690", "22691", "12068"
+            )
+            if (national.length == 10 && cloudPrefixes.any { national.startsWith(it) }) {
+                return Pair(50, "Matches commercial cloud-telephony bulk dialer prefix often used by telemarketers.")
+            }
+            val trimmed = rawNumber.trim()
+            if (trimmed.startsWith("+") || trimmed.startsWith("00")) {
+                val intlDigits = if (trimmed.startsWith("00")) digits.drop(2) else digits
+                val wangiriPrefixes = listOf("234", "224", "252", "216", "371", "375", "381", "881", "882", "883", "1900", "900")
+                if (wangiriPrefixes.any { intlDigits.startsWith(it) }) {
+                    return Pair(70, "High-risk international premium/Wangiri callback scam prefix.")
+                }
+            }
+            if (digits.length in 1..6 || digits.length > 15 || Regex("(\\d)\\1{4,}").containsMatchIn(digits)) {
+                return Pair(65, "Abnormal or repetitive digit pattern consistent with spoofed VoIP caller IDs.")
             }
             return Pair(0, null)
+        }
+
+        /**
+         * Check BOTH native protection prefs and synced Flutter Community Threat Cache
+         * across normalized phone variants (+91..., 91..., 0..., raw 10-digit).
+         */
+        fun isPhoneInLocalSpamCache(context: Context, prefs: SharedPreferences, rawNumber: String): Boolean {
+            val cleanNumber = rawNumber.replace(Regex("[^0-9+]"), "")
+            val digits = rawNumber.replace(Regex("[^0-9]"), "")
+            val candidates = linkedSetOf(rawNumber.trim(), cleanNumber, digits)
+            if (digits.isNotEmpty()) {
+                candidates.add("+$digits")
+                if (digits.length >= 10) {
+                    val last10 = digits.takeLast(10)
+                    candidates.add(last10)
+                    candidates.add("0$last10")
+                    candidates.add("91$last10")
+                    candidates.add("+91$last10")
+                }
+            }
+            for (c in candidates) {
+                if (c.isNotEmpty() && prefs.getBoolean("spam_number_$c", false)) {
+                    return true
+                }
+            }
+
+            return try {
+                val flutterPrefs = context.getSharedPreferences("FlutterSharedPreferences", Context.MODE_PRIVATE)
+                val cacheRaw = flutterPrefs.getString("flutter.cs_community_threat_cache_v1", null) ?: return false
+                val cacheJson = JSONObject(cacheRaw)
+                candidates.any { c -> c.isNotEmpty() && cacheJson.optBoolean(c, false) }
+            } catch (_: Exception) {
+                false
+            }
         }
     }
 
@@ -140,11 +219,10 @@ class CyberShieldCallStateReceiver : BroadcastReceiver() {
         timestamp: Long
     ) {
         val cleanNumber = incomingNumber.replace(Regex("[^0-9+]"), "")
-        val isLocalKnownSpam = prefs.getBoolean("spam_number_$incomingNumber", false) ||
-            prefs.getBoolean("spam_number_$cleanNumber", false)
+        val isLocalKnownSpam = isPhoneInLocalSpamCache(context, prefs, incomingNumber)
 
-        val (heuristicScore, heuristicReason) = evaluatePhoneHeuristic(incomingNumber)
-        var spamScore = if (isLocalKnownSpam) 80 else heuristicScore
+        val (heuristicScore, heuristicReason) = evaluatePhoneHeuristic(incomingNumber, contactName)
+        var spamScore = if (isLocalKnownSpam) maxOf(85, heuristicScore) else heuristicScore
         var explanation = if (isLocalKnownSpam) {
             "Matched locally cached verified spam caller."
         } else {
@@ -175,6 +253,9 @@ class CyberShieldCallStateReceiver : BroadcastReceiver() {
                 }
                 val payload = JSONObject().apply {
                     put("phone_number", incomingNumber)
+                    if (!contactName.isNullOrEmpty()) {
+                        put("caller_name", contactName)
+                    }
                 }
                 OutputStreamWriter(conn.outputStream, Charsets.UTF_8).use { it.write(payload.toString()); it.flush() }
                 if (conn.responseCode == HttpURLConnection.HTTP_OK) {

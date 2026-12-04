@@ -1,7 +1,7 @@
 import 'dart:async';
 import 'dart:convert';
 import 'dart:io' show InternetAddress, Platform, RawDatagramSocket, RawSocketEvent;
-import 'dart:typed_data';
+import 'package:flutter/services.dart';
 import 'package:http/http.dart' as http;
 import 'package:shared_preferences/shared_preferences.dart';
 import 'package:firebase_auth/firebase_auth.dart';
@@ -20,6 +20,7 @@ import 'package:cybershield/core/models/security_alert.dart';
 import 'package:cybershield/core/models/protection_models.dart';
 import 'package:cybershield/core/models/communication_models.dart';
 import 'package:cybershield/core/models/security_event_model.dart';
+import 'package:cybershield/core/services/local_communication_detector.dart';
 import 'package:cybershield/core/services/local_email_detector.dart';
 
 class ApiService {
@@ -828,7 +829,7 @@ class ApiService {
     }
   }
 
-  /// Submit SMS text to backend for smishing threat inspection (strongly typed)
+  /// Submit SMS text to backend for smishing threat inspection (with on-device fallback when offline)
   static Future<SmsScanResult> scanSms(String message) async {
     try {
       final response = await _postJsonWithFailover('/api/v1/sms/scan', {'message': message});
@@ -836,18 +837,21 @@ class ApiService {
       if (response.statusCode == 200) {
         return SmsScanResult.fromJson(jsonDecode(response.body));
       }
-      String errorMsg = 'Server returned code ${response.statusCode}';
-      try {
-        final err = jsonDecode(response.body);
-        if (err is Map && err.containsKey('detail')) {
-          errorMsg = err['detail'].toString();
-        }
-      } catch (_) {}
-      return SmsScanResult.error(errorMsg);
+      if (response.statusCode >= 400 && response.statusCode < 500 && response.statusCode != 404) {
+        String errorMsg = 'Server returned code ${response.statusCode}';
+        try {
+          final err = jsonDecode(response.body);
+          if (err is Map && err.containsKey('detail')) {
+            errorMsg = err['detail'].toString();
+          }
+        } catch (_) {}
+        return SmsScanResult.error(errorMsg);
+      }
+      return LocalCommunicationDetector.analyzeSms(message);
     } on TimeoutException {
-      return SmsScanResult.error('Analysis request timed out. Check backend status at $baseUrl.');
-    } catch (e) {
-      return SmsScanResult.error('Request failed: $e');
+      return LocalCommunicationDetector.analyzeSms(message);
+    } catch (_) {
+      return LocalCommunicationDetector.analyzeSms(message);
     }
   }
 
@@ -951,45 +955,108 @@ class ApiService {
     }
   }
 
-  /// Analyze an Android APK package from a file path using streaming upload
+  /// Analyze an Android APK package from a file path using native fast pre-inspection + streaming upload
   static Future<ApkScanResult> analyzeApkFile(
     String filePath, {
     String? filename,
   }) async {
+    Map<String, dynamic>? nativeMeta;
     try {
-      final request = http.MultipartRequest(
-        'POST',
-        Uri.parse('$baseUrl/api/v1/apk/analyze'),
+      const channel = MethodChannel('com.example.mobile/protection');
+      final raw = await channel.invokeMethod<Map<dynamic, dynamic>>(
+        'inspectApkArchive',
+        {'filePath': filePath},
       );
-      await _attachAuthHeader(request);
-      request.files.add(
-        await http.MultipartFile.fromPath(
-          'file',
-          filePath,
-          filename: filename,
-        ),
-      );
-
-      final streamedResponse = await request.send().timeout(uploadTimeout);
-      final response = await http.Response.fromStream(streamedResponse);
-
-      if (response.statusCode == 200) {
-        final decoded = jsonDecode(response.body);
-        return ApkScanResult.fromJson(decoded as Map<String, dynamic>);
+      if (raw != null && raw.isNotEmpty) {
+        nativeMeta = Map<String, dynamic>.from(raw);
       }
-      String errorMsg = 'Server responded with code ${response.statusCode}';
+    } catch (_) {}
+
+    final int fileSize = (nativeMeta?['fileSize'] as int?) ?? 0;
+    final String effectiveFilename = filename ?? (nativeMeta?['filename']?.toString() ?? 'package.apk');
+
+    // For files <= 40 MB try full APK upload (includes full DEX bytecode scanning);
+    // for larger APKs or upload failures, fall back cleanly to lightweight manifest metadata upload or on-device inspection.
+    if (fileSize <= 40 * 1024 * 1024) {
       try {
-        final err = jsonDecode(response.body);
-        if (err is Map && err.containsKey('detail')) {
-          errorMsg = err['detail'].toString();
+        final request = http.MultipartRequest(
+          'POST',
+          Uri.parse('$baseUrl/api/v1/apk/analyze'),
+        );
+        await _attachAuthHeader(request);
+        request.files.add(
+          await http.MultipartFile.fromPath(
+            'file',
+            filePath,
+            filename: effectiveFilename,
+          ),
+        );
+
+        final streamedResponse = await request.send().timeout(uploadTimeout);
+        final response = await http.Response.fromStream(streamedResponse);
+
+        if (response.statusCode == 200) {
+          final decoded = jsonDecode(response.body);
+          return ApkScanResult.fromJson(decoded as Map<String, dynamic>);
+        }
+        if (response.statusCode == 400 && nativeMeta == null) {
+          String errorMsg = 'Server responded with code ${response.statusCode}';
+          try {
+            final err = jsonDecode(response.body);
+            if (err is Map && err.containsKey('detail')) {
+              errorMsg = err['detail'].toString();
+            }
+          } catch (_) {}
+          return ApkScanResult.error(errorMsg);
+        }
+      } catch (_) {
+        // Fall through to metadata fast-path or offline analyzer
+      }
+    }
+
+    if (nativeMeta != null) {
+      try {
+        final perms = (nativeMeta['permissions'] as List?)?.map((e) => e.toString()).toList() ?? <String>[];
+        final metaPayload = <String, dynamic>{
+          'filename': effectiveFilename,
+          if (nativeMeta['manifestBase64'] != null) 'manifest_base64': nativeMeta['manifestBase64'],
+          'package_name': nativeMeta['packageName']?.toString(),
+          'app_name': nativeMeta['appName']?.toString(),
+          'version_name': nativeMeta['versionName']?.toString(),
+          'version_code': nativeMeta['versionCode']?.toString(),
+          'min_sdk': nativeMeta['minSdk'] ?? 0,
+          'target_sdk': nativeMeta['targetSdk'] ?? 0,
+          'permissions': perms,
+          'dex_count': nativeMeta['dexCount'] ?? 1,
+          'file_count': nativeMeta['fileCount'] ?? 0,
+          'has_native_libs': nativeMeta['hasNativeLibs'] == true,
+          'is_signed': nativeMeta['isSigned'] == true,
+        };
+        final metaResp = await _postJsonWithFailover('/api/v1/apk/analyze-metadata', metaPayload);
+        if (metaResp.statusCode == 200) {
+          final decoded = jsonDecode(metaResp.body);
+          return ApkScanResult.fromJson(decoded as Map<String, dynamic>);
         }
       } catch (_) {}
-      return ApkScanResult.error(errorMsg);
-    } on TimeoutException {
-      return ApkScanResult.error('APK upload or analysis timed out (90s limit). Check network connection.');
-    } catch (e) {
-      return ApkScanResult.error('APK analysis failed: $e');
+
+      // Guaranteed on-device offline inspection via native PackageManager metadata
+      return LocalCommunicationDetector.analyzeApkMetadataOffline(
+        filename: effectiveFilename,
+        packageName: nativeMeta['packageName']?.toString() ?? 'unknown',
+        appName: nativeMeta['appName']?.toString() ?? effectiveFilename.replaceAll('.apk', ''),
+        versionName: nativeMeta['versionName']?.toString() ?? 'unknown',
+        versionCode: nativeMeta['versionCode']?.toString() ?? 'unknown',
+        minSdk: (nativeMeta['minSdk'] as int?) ?? 0,
+        targetSdk: (nativeMeta['targetSdk'] as int?) ?? 0,
+        permissions: (nativeMeta['permissions'] as List?)?.map((e) => e.toString()).toList() ?? <String>[],
+        fileCount: (nativeMeta['fileCount'] as int?) ?? 0,
+        dexCount: (nativeMeta['dexCount'] as int?) ?? 1,
+        hasNativeLibs: nativeMeta['hasNativeLibs'] == true,
+        isSigned: nativeMeta['isSigned'] == true,
+      );
     }
+
+    return ApkScanResult.error('APK analysis failed: unable to inspect package archive.');
   }
 
   /// Analyze an Android APK package (.apk) via multipart upload from memory bytes
@@ -1031,6 +1098,32 @@ class ApiService {
     } catch (e) {
       return ApkScanResult.error('APK analysis failed: $e');
     }
+  }
+
+  /// Analyze Android APK permissions using native inspection when filePath is given (prevents OOM on >50MB APKs)
+  static Future<PermissionScanResult> analyzePermissionsApkFile(
+    String filePath, {
+    String? filename,
+  }) async {
+    try {
+      const channel = MethodChannel('com.example.mobile/protection');
+      final raw = await channel.invokeMethod<Map<dynamic, dynamic>>(
+        'inspectApkArchive',
+        {'filePath': filePath},
+      );
+      if (raw != null && raw.isNotEmpty) {
+        final perms = (raw['permissions'] as List?)?.map((e) => e.toString()).toList() ?? <String>[];
+        return await analyzePermissionsList(
+          permissions: perms,
+          appName: raw['appName']?.toString() ?? (filename ?? 'Android Application'),
+          packageName: raw['packageName']?.toString() ?? 'unknown.package',
+          minSdk: (raw['minSdk'] as int?) ?? 0,
+          targetSdk: (raw['targetSdk'] as int?) ?? 0,
+          versionName: raw['versionName']?.toString() ?? '1.0',
+        );
+      }
+    } catch (_) {}
+    return PermissionScanResult.error('Failed to extract permissions from APK archive.');
   }
 
   /// Analyze AndroidManifest permissions from an uploaded APK file via multipart upload

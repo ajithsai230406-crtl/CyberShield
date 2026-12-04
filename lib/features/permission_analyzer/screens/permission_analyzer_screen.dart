@@ -68,6 +68,7 @@ class _PermissionAnalyzerScreenState extends State<PermissionAnalyzerScreen>
   bool _isCustomMode = false;
 
   // APK Upload State
+  String? _selectedFilePath;
   Uint8List? _selectedApkBytes;
   String? _selectedFilename;
   int? _selectedFileSize;
@@ -295,12 +296,18 @@ class _PermissionAnalyzerScreenState extends State<PermissionAnalyzerScreen>
 
       if (files.isNotEmpty) {
         final file = files.first;
-        final bytes = await file.xFile.readAsBytes();
+        final path = file.path;
+        final int size = await file.xFile.length();
+        Uint8List? bytes;
+        if (path == null) {
+          bytes = await file.xFile.readAsBytes();
+        }
 
         setState(() {
+          _selectedFilePath = path;
           _selectedApkBytes = bytes;
           _selectedFilename = file.name;
-          _selectedFileSize = bytes.length;
+          _selectedFileSize = size;
           _errorMessage = null;
           _scanResult = null;
         });
@@ -316,6 +323,7 @@ class _PermissionAnalyzerScreenState extends State<PermissionAnalyzerScreen>
     try {
       final bytes = base64Decode(preset.base64Data);
       setState(() {
+        _selectedFilePath = null;
         _selectedApkBytes = bytes;
         _selectedFilename = preset.filename;
         _selectedFileSize = bytes.length;
@@ -330,7 +338,7 @@ class _PermissionAnalyzerScreenState extends State<PermissionAnalyzerScreen>
   }
 
   Future<void> _analyzeApkFile() async {
-    if (_selectedApkBytes == null || _selectedFilename == null) {
+    if (_selectedFilePath == null && _selectedApkBytes == null) {
       setState(() {
         _errorMessage = 'Please select or upload an APK file first.';
       });
@@ -344,10 +352,18 @@ class _PermissionAnalyzerScreenState extends State<PermissionAnalyzerScreen>
     });
 
     try {
-      final result = await ApiService.analyzePermissionsApk(
-        _selectedApkBytes!,
-        filename: _selectedFilename!,
-      );
+      final PermissionScanResult result;
+      if (_selectedFilePath != null) {
+        result = await ApiService.analyzePermissionsApkFile(
+          _selectedFilePath!,
+          filename: _selectedFilename,
+        );
+      } else {
+        result = await ApiService.analyzePermissionsApk(
+          _selectedApkBytes!,
+          filename: _selectedFilename!,
+        );
+      }
 
       if (result.isError) {
         setState(() {
@@ -803,6 +819,7 @@ class _PermissionAnalyzerScreenState extends State<PermissionAnalyzerScreen>
                         icon: const Icon(Icons.close_rounded, color: AppColors.textMuted, size: 18),
                         onPressed: () {
                           setState(() {
+                            _selectedFilePath = null;
                             _selectedApkBytes = null;
                             _selectedFilename = null;
                             _selectedFileSize = null;
@@ -854,7 +871,7 @@ class _PermissionAnalyzerScreenState extends State<PermissionAnalyzerScreen>
         }),
         const SizedBox(height: 12),
         ElevatedButton.icon(
-          onPressed: (_selectedApkBytes != null && !_isLoading) ? _analyzeApkFile : null,
+          onPressed: ((_selectedFilePath != null || _selectedApkBytes != null) && !_isLoading) ? _analyzeApkFile : null,
           icon: const Icon(Icons.security_rounded),
           label: const Text('Analyze APK Permissions'),
           style: ElevatedButton.styleFrom(

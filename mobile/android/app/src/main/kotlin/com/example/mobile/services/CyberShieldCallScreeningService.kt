@@ -77,6 +77,12 @@ class CyberShieldCallScreeningService : CallScreeningService() {
             return
         }
 
+        val callerDisplayName: String? = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            callDetails.callerDisplayName?.toString()?.trim()?.takeIf { it.isNotEmpty() }
+        } else {
+            null
+        }
+
         // Whitelist check: Trusted contacts bypass screening and are never blocked or silenced
         val flutterPrefs = try {
             getSharedPreferences("FlutterSharedPreferences", Context.MODE_PRIVATE)
@@ -100,7 +106,7 @@ class CyberShieldCallScreeningService : CallScreeningService() {
             var wasSilenced = false
             var wasBlocked = false
             val decision: ScreeningDecision = try {
-                evaluateCaller(prefs, phoneNumber)
+                evaluateCaller(prefs, phoneNumber, callerDisplayName)
             } catch (_: Exception) {
                 // Fail-safe: never block legitimate callers on unexpected error
                 ScreeningDecision(
@@ -171,11 +177,16 @@ class CyberShieldCallScreeningService : CallScreeningService() {
                 )
             }
 
-            // Emit enriched event to Flutter if active
+            // Emit enriched event to Flutter if active and queue for communication hub sync
             val eventMap = hashMapOf<String, Any?>(
                 "type" to "call",
+                "communicationType" to "call",
+                "sourceApp" to "Phone Call",
+                "sender" to phoneNumber,
                 "phoneNumber" to phoneNumber,
+                "callerName" to callerDisplayName,
                 "callDirection" to "incoming",
+                "callStatus" to (if (wasBlocked) "blocked" else if (wasSilenced) "silenced" else "incoming"),
                 "isKnownSpam" to decision.isKnownSpam,
                 "spamScore" to decision.spamScore,
                 "classification" to decision.classification,
@@ -184,26 +195,49 @@ class CyberShieldCallScreeningService : CallScreeningService() {
                 "explanation" to decision.explanation,
                 "evidenceTags" to decision.evidenceTags,
                 "wasSilenced" to wasSilenced,
+                "wasBlocked" to wasBlocked,
                 "backendEvaluated" to decision.backendEvaluated,
                 "timestamp" to timestamp
             )
+            enqueuePendingCommEvent(prefs, eventMap)
             mainHandler.post {
                 ProtectionEventBus.emitEvent(eventMap)
             }
         }
     }
 
-    private fun evaluateCaller(prefs: SharedPreferences, phoneNumber: String): ScreeningDecision {
+    private fun enqueuePendingCommEvent(prefs: SharedPreferences, eventMap: Map<String, Any?>) {
+        try {
+            val existing = prefs.getString("pending_comm_events", null)
+            val oldArr = if (existing != null) JSONArray(existing) else JSONArray()
+            val newArr = JSONArray()
+            newArr.put(JSONObject(eventMap))
+            val limit = minOf(oldArr.length(), 99)
+            for (i in 0 until limit) {
+                newArr.put(oldArr.get(i))
+            }
+            prefs.edit().putString("pending_comm_events", newArr.toString()).apply()
+        } catch (_: Exception) {}
+    }
+
+    private fun evaluateCaller(
+        prefs: SharedPreferences,
+        phoneNumber: String,
+        callerDisplayName: String? = null
+    ): ScreeningDecision {
         val cleanNumber = phoneNumber.replace(Regex("[^0-9+]"), "")
-        val isLocalKnownSpam = prefs.getBoolean("spam_number_$phoneNumber", false) ||
-            prefs.getBoolean("spam_number_$cleanNumber", false)
+        val isLocalKnownSpam = CyberShieldCallStateReceiver.isPhoneInLocalSpamCache(this, prefs, phoneNumber)
+        val (heuristicScore, heuristicReason) = CyberShieldCallStateReceiver.evaluatePhoneHeuristic(
+            phoneNumber,
+            callerDisplayName
+        )
 
         val apiBaseUrl = prefs.getString(KEY_API_BASE_URL, null)?.trim()?.trimEnd('/')
         val authToken = prefs.getString(KEY_AUTH_TOKEN, null)?.trim()
 
         // Try live CyberShield backend call-screening API with strict short timeout
         if (!apiBaseUrl.isNullOrEmpty()) {
-            val remote = queryBackendScreeningApi(apiBaseUrl, authToken, phoneNumber)
+            val remote = queryBackendScreeningApi(apiBaseUrl, authToken, phoneNumber, callerDisplayName)
             if (remote != null) {
                 if (remote.isKnownSpam && remote.spamScore >= 70) {
                     prefs.edit()
@@ -211,22 +245,36 @@ class CyberShieldCallScreeningService : CallScreeningService() {
                         .putBoolean("spam_number_$cleanNumber", true)
                         .apply()
                 }
+                // Never downgrade local verified cache or carrier spam alert if backend returned lower
+                val maxLocal = if (isLocalKnownSpam) maxOf(85, heuristicScore) else heuristicScore
+                if (maxLocal > remote.spamScore) {
+                    val cls = if (maxLocal >= 70) "High Risk" else "Suspicious"
+                    val act = if (maxLocal >= 70) "silence" else "warn"
+                    return ScreeningDecision(
+                        isKnownSpam = true,
+                        spamScore = maxLocal,
+                        classification = cls,
+                        confidence = "High",
+                        recommendedAction = act,
+                        explanation = heuristicReason ?: remote.explanation,
+                        evidenceTags = (remote.evidenceTags + "local_or_carrier_spam").distinct(),
+                        backendEvaluated = true
+                    )
+                }
                 return remote
             }
         }
 
-        // On-device heuristic check for Indian TRAI series, Wangiri, toll-free spoofing
-        val (heuristicScore, heuristicReason) = CyberShieldCallStateReceiver.evaluatePhoneHeuristic(phoneNumber)
-
-        // Safe offline fallback: local cached spam or telecom heuristics
+        // Safe offline fallback: local cached spam or telecom/carrier heuristics
         return if (isLocalKnownSpam) {
+            val effectiveScore = maxOf(85, heuristicScore)
             ScreeningDecision(
                 isKnownSpam = true,
-                spamScore = 80,
+                spamScore = effectiveScore,
                 classification = "High Risk",
-                confidence = "Medium",
+                confidence = "High",
                 recommendedAction = "silence",
-                explanation = "Matched locally cached verified spam number while offline.",
+                explanation = heuristicReason ?: "Matched locally cached verified spam number while offline.",
                 evidenceTags = listOf("local_spam_cache"),
                 backendEvaluated = false
             )
@@ -260,7 +308,8 @@ class CyberShieldCallScreeningService : CallScreeningService() {
     private fun queryBackendScreeningApi(
         apiBaseUrl: String,
         authToken: String?,
-        phoneNumber: String
+        phoneNumber: String,
+        callerDisplayName: String? = null
     ): ScreeningDecision? {
         var conn: HttpURLConnection? = null
         return try {
@@ -278,6 +327,9 @@ class CyberShieldCallScreeningService : CallScreeningService() {
 
             val payload = JSONObject().apply {
                 put("phone_number", phoneNumber)
+                if (!callerDisplayName.isNullOrEmpty()) {
+                    put("caller_name", callerDisplayName)
+                }
             }
             OutputStreamWriter(conn.outputStream, Charsets.UTF_8).use { writer ->
                 writer.write(payload.toString())
