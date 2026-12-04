@@ -185,29 +185,17 @@ class CyberShieldCallStateReceiver : BroadcastReceiver() {
         lastTimestamp = now
 
         val contactName = lookupContactName(context, incomingNumber)
-        val isKnownContact = if (hasContactsPermission(context)) contactName != null else null
+        val (nameScore, _) = evaluatePhoneHeuristic(incomingNumber, contactName)
+        val isKnownContact = if (hasContactsPermission(context)) (contactName != null && nameScore == 0) else null
 
-        // If it's a known saved contact, allow without spam alert
-        if (isKnownContact == true) {
-            val eventMap = hashMapOf<String, Any?>(
-                "type" to "comm_call",
-                "communicationType" to "call",
-                "sourceApp" to "Phone Call",
-                "sender" to incomingNumber,
-                "phoneNumber" to incomingNumber,
-                "callerName" to contactName,
-                "isKnownContact" to true,
-                "callStatus" to "incoming",
-                "timestamp" to now
-            )
-            ProtectionEventBus.emitEvent(eventMap)
-            enqueuePendingEvent(prefs, eventMap)
-            return
-        }
-
-        // Screen caller for Android 9 fallback
+        // Always screen every incoming call (Safe OR Risky) unless CallScreeningService already handled this ring
+        val pendingResult = goAsync()
         executor.execute {
-            screenAndAlertCaller(context.applicationContext, prefs, incomingNumber, contactName, now)
+            try {
+                screenAndAlertCaller(context.applicationContext, prefs, incomingNumber, contactName, isKnownContact, now)
+            } finally {
+                try { pendingResult.finish() } catch (_: Exception) {}
+            }
         }
     }
 
@@ -216,9 +204,15 @@ class CyberShieldCallStateReceiver : BroadcastReceiver() {
         prefs: SharedPreferences,
         incomingNumber: String,
         contactName: String?,
+        isKnownContact: Boolean?,
         timestamp: Long
     ) {
         val cleanNumber = incomingNumber.replace(Regex("[^0-9+]"), "")
+        // Skip duplicate screening/alert if Android 10+ CallScreeningService just processed this ring within 15s
+        if (CyberShieldNotificationListenerService.shouldSkipDuplicateNotificationAlert(prefs, "call_$cleanNumber", 15_000L)) {
+            return
+        }
+
         val isLocalKnownSpam = isPhoneInLocalSpamCache(context, prefs, incomingNumber)
 
         val (heuristicScore, heuristicReason) = evaluatePhoneHeuristic(incomingNumber, contactName)
@@ -226,18 +220,18 @@ class CyberShieldCallStateReceiver : BroadcastReceiver() {
         var explanation = if (isLocalKnownSpam) {
             "Matched locally cached verified spam caller."
         } else {
-            heuristicReason ?: "Incoming call screened."
+            heuristicReason ?: (if (isKnownContact == true) "Saved contact ($contactName) verified Safe." else "No spam reports or telecom risk patterns found.")
         }
         var classification = when {
             spamScore >= 70 -> "High Risk"
-            spamScore >= 40 -> "Suspicious"
+            spamScore >= 25 -> "Suspicious"
             else -> "Safe"
         }
 
-        // Try live backend check if configured
-        val apiBaseUrl = prefs.getString(KEY_API_BASE_URL, null)?.trim()?.trimEnd('/')
+        // Try live backend check (falls back to cloud URL if preference not yet saved)
+        val apiBaseUrl = CyberShieldNotificationListenerService.resolveApiBaseUrl(prefs)
         val authToken = prefs.getString(KEY_AUTH_TOKEN, null)?.trim()
-        if (!apiBaseUrl.isNullOrEmpty()) {
+        run {
             var conn: HttpURLConnection? = null
             try {
                 val url = URL("$apiBaseUrl/api/v1/calls/screen")
@@ -264,7 +258,7 @@ class CyberShieldCallStateReceiver : BroadcastReceiver() {
                     val remoteScore = json.optInt("spam_score", 0)
                     val remoteClass = json.optString("classification", classification)
                     val remoteExpl = json.optString("explanation", explanation)
-                    if (remoteScore > spamScore) {
+                    if (remoteScore >= spamScore) {
                         spamScore = remoteScore
                         classification = remoteClass
                         explanation = remoteExpl
@@ -285,7 +279,7 @@ class CyberShieldCallStateReceiver : BroadcastReceiver() {
             "sender" to incomingNumber,
             "phoneNumber" to incomingNumber,
             "callerName" to contactName,
-            "isKnownContact" to false,
+            "isKnownContact" to (isKnownContact == true && !isSpam),
             "isKnownSpam" to isSpam,
             "spamScore" to spamScore,
             "classification" to classification,
@@ -297,9 +291,7 @@ class CyberShieldCallStateReceiver : BroadcastReceiver() {
         ProtectionEventBus.emitEvent(eventMap)
         enqueuePendingEvent(prefs, eventMap)
 
-        if (isSpam) {
-            postCallWarningAlert(context, incomingNumber, classification, spamScore, explanation)
-        }
+        postCallWarningAlert(context, incomingNumber, classification, spamScore, explanation, isThreat = isSpam)
     }
 
     private fun postCallWarningAlert(
@@ -307,12 +299,15 @@ class CyberShieldCallStateReceiver : BroadcastReceiver() {
         phoneNumber: String,
         classification: String,
         spamScore: Int,
-        explanation: String
+        explanation: String,
+        isThreat: Boolean = true
     ) {
         val manager = context.getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager ?: return
+        val statusChannelId = CyberShieldNotificationListenerService.CHANNEL_STATUS_ID
+        val targetChannelId = if (isThreat) CHANNEL_ID else statusChannelId
 
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-            val channel = NotificationChannel(
+            val alertChannel = NotificationChannel(
                 CHANNEL_ID,
                 CHANNEL_NAME,
                 NotificationManager.IMPORTANCE_HIGH
@@ -321,7 +316,13 @@ class CyberShieldCallStateReceiver : BroadcastReceiver() {
                 enableLights(true)
                 enableVibration(true)
             }
-            manager.createNotificationChannel(channel)
+            val safeChannel = NotificationChannel(
+                statusChannelId,
+                CyberShieldNotificationListenerService.CHANNEL_STATUS_NAME,
+                NotificationManager.IMPORTANCE_DEFAULT
+            )
+            manager.createNotificationChannel(alertChannel)
+            manager.createNotificationChannel(safeChannel)
         }
 
         val launchIntent = Intent(context, MainActivity::class.java).apply {
@@ -347,15 +348,23 @@ class CyberShieldCallStateReceiver : BroadcastReceiver() {
             }
         )
 
-        val title = "CyberShield: $classification Caller ($phoneNumber)"
-        val body = "Incoming caller $phoneNumber flagged with $spamScore% spam risk. $explanation Decline or do not share OTPs."
+        val title = if (isThreat) {
+            "CyberShield RISKY Caller: $phoneNumber ($spamScore% Risk)"
+        } else {
+            "CyberShield Safe Call: $phoneNumber"
+        }
+        val body = if (isThreat) {
+            "Incoming caller $phoneNumber flagged with $spamScore% spam risk ($classification). $explanation Decline or do not share OTPs."
+        } else {
+            "Risk Score: $spamScore/100 (Safe) • $explanation"
+        }
 
-        val builder = NotificationCompat.Builder(context, CHANNEL_ID)
-            .setSmallIcon(android.R.drawable.ic_dialog_alert)
+        val builder = NotificationCompat.Builder(context, targetChannelId)
+            .setSmallIcon(if (isThreat) android.R.drawable.ic_dialog_alert else android.R.drawable.ic_dialog_info)
             .setContentTitle(title)
             .setContentText(body)
             .setStyle(NotificationCompat.BigTextStyle().bigText(body))
-            .setPriority(NotificationCompat.PRIORITY_HIGH)
+            .setPriority(if (isThreat) NotificationCompat.PRIORITY_HIGH else NotificationCompat.PRIORITY_DEFAULT)
             .setContentIntent(pendingIntent)
             .setAutoCancel(true)
 

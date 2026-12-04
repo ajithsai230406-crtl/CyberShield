@@ -96,8 +96,55 @@ class CyberShieldCallScreeningService : CallScreeningService() {
         } catch (_: Exception) { emptyList() }
 
         val normIncoming = phoneNumber.replace(Regex("[^0-9+]"), "")
-        if (normIncoming.isNotEmpty() && whitelist.any { it == normIncoming || (it.length >= 7 && normIncoming.endsWith(it)) || (normIncoming.length >= 7 && it.endsWith(normIncoming)) }) {
+        val isWhitelisted = normIncoming.isNotEmpty() && whitelist.any {
+            it == normIncoming || (it.length >= 7 && normIncoming.endsWith(it)) || (normIncoming.length >= 7 && it.endsWith(normIncoming))
+        }
+        if (isWhitelisted) {
             respondToCall(callDetails, CallResponse.Builder().build())
+            executor.execute {
+                val ts = System.currentTimeMillis()
+                val decision = ScreeningDecision(
+                    isKnownSpam = false,
+                    spamScore = 0,
+                    classification = "Safe",
+                    confidence = "High",
+                    recommendedAction = "allow",
+                    explanation = "Caller is in your CyberShield trusted whitelist.",
+                    evidenceTags = listOf("trusted_whitelist"),
+                    backendEvaluated = false
+                )
+                persistScreenedCall(prefs, phoneNumber, decision, false, ts)
+                CyberShieldNotificationListenerService.shouldSkipDuplicateNotificationAlert(prefs, "call_$normIncoming", 15_000L)
+                postCallAlert(
+                    phoneNumber = phoneNumber,
+                    title = "CyberShield Safe Call: $phoneNumber",
+                    body = "Risk Score: 0/100 (Safe) • Trusted whitelist caller.",
+                    isThreat = false
+                )
+                val eventMap = hashMapOf<String, Any?>(
+                    "type" to "call",
+                    "communicationType" to "call",
+                    "sourceApp" to "Phone Call",
+                    "sender" to phoneNumber,
+                    "phoneNumber" to phoneNumber,
+                    "callerName" to callerDisplayName,
+                    "callDirection" to "incoming",
+                    "callStatus" to "incoming",
+                    "isKnownSpam" to false,
+                    "spamScore" to 0,
+                    "classification" to "Safe",
+                    "confidence" to "High",
+                    "recommendedAction" to "allow",
+                    "explanation" to decision.explanation,
+                    "evidenceTags" to decision.evidenceTags,
+                    "wasSilenced" to false,
+                    "wasBlocked" to false,
+                    "backendEvaluated" to false,
+                    "timestamp" to ts
+                )
+                enqueuePendingCommEvent(prefs, eventMap)
+                mainHandler.post { ProtectionEventBus.emitEvent(eventMap) }
+            }
             return
         }
 
@@ -157,23 +204,36 @@ class CyberShieldCallScreeningService : CallScreeningService() {
             val timestamp = System.currentTimeMillis()
             persistScreenedCall(prefs, phoneNumber, decision, wasSilenced || wasBlocked, timestamp)
 
+            val dedupKey = "call_${phoneNumber.replace(Regex("[^0-9+]"), "")}"
+            CyberShieldNotificationListenerService.shouldSkipDuplicateNotificationAlert(prefs, dedupKey, 15_000L)
+
             if (wasBlocked) {
                 postCallAlert(
                     phoneNumber = phoneNumber,
-                    title = "CyberShield: Spam Call Blocked",
-                    body = "Incoming fraud call from $phoneNumber (${decision.classification}, score ${decision.spamScore}/100) was automatically blocked."
+                    title = "CyberShield RISKY Call Blocked: $phoneNumber",
+                    body = "Incoming fraud call from $phoneNumber (${decision.classification}, score ${decision.spamScore}/100) was automatically blocked.",
+                    isThreat = true
                 )
             } else if (wasSilenced) {
                 postCallAlert(
                     phoneNumber = phoneNumber,
-                    title = "CyberShield: Spam Caller Silenced",
-                    body = "Incoming call from $phoneNumber (${decision.classification}, score ${decision.spamScore}/100) was silenced. ${decision.explanation}"
+                    title = "CyberShield RISKY Call Silenced: $phoneNumber",
+                    body = "Incoming call from $phoneNumber (${decision.classification}, score ${decision.spamScore}/100) was silenced. ${decision.explanation}",
+                    isThreat = true
                 )
             } else if (decision.isKnownSpam || decision.recommendedAction == "warn" || decision.spamScore >= 25) {
                 postCallAlert(
                     phoneNumber = phoneNumber,
-                    title = "CyberShield: Suspicious Caller Warning",
-                    body = "Caller $phoneNumber flagged as ${decision.classification} (score ${decision.spamScore}/100). ${decision.explanation}"
+                    title = "CyberShield RISKY Caller: $phoneNumber (${decision.spamScore}% Risk)",
+                    body = "Caller $phoneNumber flagged as ${decision.classification} (score ${decision.spamScore}/100). ${decision.explanation}",
+                    isThreat = true
+                )
+            } else {
+                postCallAlert(
+                    phoneNumber = phoneNumber,
+                    title = "CyberShield Safe Call: $phoneNumber",
+                    body = "Risk Score: ${decision.spamScore}/100 (Safe) • ${decision.explanation}",
+                    isThreat = false
                 )
             }
 
@@ -232,11 +292,11 @@ class CyberShieldCallScreeningService : CallScreeningService() {
             callerDisplayName
         )
 
-        val apiBaseUrl = prefs.getString(KEY_API_BASE_URL, null)?.trim()?.trimEnd('/')
+        val apiBaseUrl = CyberShieldNotificationListenerService.resolveApiBaseUrl(prefs)
         val authToken = prefs.getString(KEY_AUTH_TOKEN, null)?.trim()
 
         // Try live CyberShield backend call-screening API with strict short timeout
-        if (!apiBaseUrl.isNullOrEmpty()) {
+        run {
             val remote = queryBackendScreeningApi(apiBaseUrl, authToken, phoneNumber, callerDisplayName)
             if (remote != null) {
                 if (remote.isKnownSpam && remote.spamScore >= 70) {
@@ -407,22 +467,31 @@ class CyberShieldCallScreeningService : CallScreeningService() {
         }
     }
 
-    private fun postCallAlert(phoneNumber: String, title: String, body: String) {
+    private fun postCallAlert(phoneNumber: String, title: String, body: String, isThreat: Boolean = true) {
         try {
             val manager = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+            val statusChannelId = CyberShieldNotificationListenerService.CHANNEL_STATUS_ID
+            val targetChannelId = if (isThreat) CHANNEL_ID else statusChannelId
+
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-                val channel = NotificationChannel(
+                val alertChannel = NotificationChannel(
                     CHANNEL_ID,
                     "CyberShield Threat Alerts",
                     NotificationManager.IMPORTANCE_HIGH
                 )
-                manager.createNotificationChannel(channel)
+                val safeChannel = NotificationChannel(
+                    statusChannelId,
+                    CyberShieldNotificationListenerService.CHANNEL_STATUS_NAME,
+                    NotificationManager.IMPORTANCE_DEFAULT
+                )
+                manager.createNotificationChannel(alertChannel)
+                manager.createNotificationChannel(safeChannel)
             }
 
             val launchIntent = Intent(this, MainActivity::class.java).apply {
                 action = "com.example.mobile.ACTION_VIEW_THREAT"
                 flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP
-                putExtra("extra_screen", "spam_report_details")
+                putExtra("extra_screen", "call_screening")
                 putExtra("extra_type", "call")
                 putExtra("extra_category", "phone")
                 putExtra("extra_target", phoneNumber)
@@ -443,12 +512,12 @@ class CyberShieldCallScreeningService : CallScreeningService() {
                 }
             )
 
-            val builder = NotificationCompat.Builder(this, CHANNEL_ID)
-                .setSmallIcon(android.R.drawable.ic_dialog_alert)
+            val builder = NotificationCompat.Builder(this, targetChannelId)
+                .setSmallIcon(if (isThreat) android.R.drawable.ic_dialog_alert else android.R.drawable.ic_dialog_info)
                 .setContentTitle(title)
                 .setContentText(body)
                 .setStyle(NotificationCompat.BigTextStyle().bigText(body))
-                .setPriority(NotificationCompat.PRIORITY_HIGH)
+                .setPriority(if (isThreat) NotificationCompat.PRIORITY_HIGH else NotificationCompat.PRIORITY_DEFAULT)
                 .setContentIntent(pendingIntent)
                 .setAutoCancel(true)
 

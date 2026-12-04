@@ -13,6 +13,7 @@ import 'package:shared_preferences/shared_preferences.dart';
 import 'package:cybershield/core/models/communication_models.dart';
 import 'package:cybershield/core/services/api_service.dart';
 import 'package:cybershield/core/services/alert_service.dart';
+import 'package:cybershield/core/services/firestore_history_service.dart';
 import 'package:cybershield/core/services/gmail_service.dart';
 import 'package:cybershield/core/services/local_communication_detector.dart';
 import 'package:cybershield/core/services/protection_service.dart';
@@ -357,6 +358,41 @@ class CommunicationService {
           metadata: {'record_id': record.recordId, 'source_app': record.sourceApp},
         ),
       );
+
+      // Mirror every analyzed communication (Safe AND Risky) into Audit History & Cloud Firestore
+      if (record.isAnalyzed) {
+        final historyType = record.isCall
+            ? 'CALL'
+            : (record.communicationType == 'email'
+                ? 'EMAIL'
+                : (record.communicationType == 'sms' ? 'SMS' : 'NOTIFICATION'));
+        final historyTarget = record.isCall
+            ? record.senderIdentifier
+            : (record.messagePreview.isNotEmpty
+                ? '${record.senderIdentifier}: ${record.messagePreview}'
+                : record.displayTitle);
+        unawaited(
+          FirestoreHistoryService.instance.recordScan(
+            scanType: historyType,
+            target: historyTarget,
+            riskScore: record.riskScore,
+            classification: record.classification,
+            summary: record.explanation,
+            result: {
+              'record_id': record.recordId,
+              'source_app': record.sourceApp,
+              'communication_type': record.communicationType,
+              'sender': record.senderIdentifier,
+              'caller_name': record.callerName,
+              'threat_categories': record.threatCategories,
+              'findings': record.findings,
+              'explanation': record.explanation,
+              'recommended_action': record.recommendedAction,
+            },
+            metadata: {'record_id': record.recordId, 'source_app': record.sourceApp},
+          ),
+        );
+      }
 
       // Generate alert/notification ONLY for meaningful threats (>= 41%), never for normal safe messages
       if (record.isAnalyzed && record.riskScore >= 41) {

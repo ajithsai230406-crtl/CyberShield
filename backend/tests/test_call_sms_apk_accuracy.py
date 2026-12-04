@@ -165,6 +165,54 @@ class TestSmsDetectionAccuracy:
         assert res.classification == "Malicious"
         assert res.risk_score >= 70
 
+    def test_temporarily_suspended_unusual_activity_phishing_sms(self):
+        res = self.detector.analyze(
+            "URGENT: Your bank account has been temporarily suspended due to unusual activity. Verify your identity within 12 hours or your access will be permanently locked: [example-link]"
+        )
+        assert res.classification == "Malicious"
+        assert res.risk_score >= 70
+
+    def test_automatic_safe_and_risky_call_sms_stored_in_audit_history(self):
+        # 1. Safe incoming call
+        call_resp = client.post(
+            "/api/v1/calls/screen",
+            json={"phone_number": "+919876500112", "caller_name": "Alex"},
+        )
+        assert call_resp.status_code == 200
+        assert call_resp.json()["classification"] == "Safe"
+
+        # 2. Safe incoming Google Messages SMS/RCS
+        safe_sms_resp = client.post(
+            "/api/v1/notifications/analyze",
+            json={
+                "package_name": "com.google.android.apps.messaging",
+                "title": "Alex",
+                "text": "Hey, lunch at 1pm today?",
+            },
+        )
+        assert safe_sms_resp.status_code == 200
+        assert safe_sms_resp.json()["classification"] == "Safe"
+
+        # 3. Risky incoming Google Messages RCS phishing
+        risky_sms_resp = client.post(
+            "/api/v1/notifications/analyze",
+            json={
+                "package_name": "com.google.android.apps.messaging",
+                "title": "Rohith Mcet",
+                "text": "URGENT: Your bank account has been temporarily suspended due to unusual activity. Verify your identity within 12 hours or your access will be permanently locked: [example-link]",
+            },
+        )
+        assert risky_sms_resp.status_code == 200
+        assert risky_sms_resp.json()["risk_score"] >= 70
+        assert risky_sms_resp.json()["classification"] in ("Critical", "High Risk")
+
+        hist_calls = client.get("/api/v1/history?scan_type=CALL&limit=20").json()
+        assert any("+919876500112" in s["target"] and s["classification"] == "Safe" for s in hist_calls["scans"])
+
+        hist_sms = client.get("/api/v1/history?scan_type=SMS&limit=20").json()
+        assert any("Alex" in s["target"] and s["classification"] == "Safe" for s in hist_sms["scans"])
+        assert any("Rohith Mcet" in s["target"] and s["risk_score"] >= 70 for s in hist_sms["scans"])
+
 
 class TestRealApkBinaryAnalyzer:
     def test_utf16le_permission_extraction(self):

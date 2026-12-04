@@ -46,10 +46,33 @@ class CyberShieldNotificationListenerService : NotificationListenerService() {
         const val KEY_PENDING_COMM_EVENTS = "pending_comm_events"
         const val CHANNEL_ID = "cybershield_threat_alerts"
         const val CHANNEL_NAME = "CyberShield Threat Alerts"
+        const val CHANNEL_STATUS_ID = "cybershield_safe_status"
+        const val CHANNEL_STATUS_NAME = "CyberShield Verification Status"
+        const val DEFAULT_API_BASE_URL = "https://cybershield-api-production-3d05c0b0.up.railway.app"
         private const val DEDUP_WINDOW_MS = 30_000L
         private const val MAX_DEDUP_CACHE = 200
         private const val MAX_PENDING_EVENTS = 100
         private const val BACKEND_TIMEOUT_MS = 3500
+
+        fun resolveApiBaseUrl(prefs: SharedPreferences): String {
+            val saved = prefs.getString(KEY_API_BASE_URL, null)?.trim()?.trimEnd('/')
+            return if (!saved.isNullOrEmpty()) saved else DEFAULT_API_BASE_URL
+        }
+
+        fun shouldSkipDuplicateNotificationAlert(
+            prefs: SharedPreferences,
+            dedupKey: String,
+            windowMs: Long = 12_000L
+        ): Boolean {
+            val safeKey = "alert_dedup_${dedupKey.hashCode()}"
+            val now = System.currentTimeMillis()
+            val last = prefs.getLong(safeKey, 0L)
+            if (last > 0L && (now - last) < windowMs) {
+                return true
+            }
+            prefs.edit().putLong(safeKey, now).apply()
+            return false
+        }
 
         // Sensitive regex patterns for privacy redaction
         private val CARD_PATTERN = Pattern.compile("\\b(?:\\d{4}[ -]?){3}\\d{1,4}\\b")
@@ -97,7 +120,8 @@ class CyberShieldNotificationListenerService : NotificationListenerService() {
             "e-challan", "traffic challan", "fastag", "epfo", "pm kisan", "rummy", "teen patti",
             "share your otp", "share otp", "enter otp", "upi pin", "upi collect", "approve collect",
             "click here to verify", "update your payment", "confirm your identity",
-            "suspicious activity", "security alert", "password expired",
+            "verify your identity", "temporarily suspended", "permanently locked", "unusual activity",
+            "suspicious activity", "security alert", "password expired", "account has been",
             "limited time offer", "act now", "expire today", "last chance", "final notice"
         )
 
@@ -122,9 +146,9 @@ class CyberShieldNotificationListenerService : NotificationListenerService() {
                 reasons.add("Matches fake KYC/PAN, utility disconnection, or SIM deactivation scam lure")
             }
 
-            if (Regex("\\b(account\\s+(?:will\\s+be\\s+)?(?:blocked|suspended|closed|frozen)|debit card|credit card|unauthorized\\s+(?:transaction|access|debit)|final notice)\\b").containsMatchIn(lower)) {
-                score += 30
-                reasons.add("Fabricates urgent account suspension or unauthorized transaction alert")
+            if (Regex("\\b((?:bank\\s+)?account\\s+(?:[a-z]+\\s+){0,4}(?:blocked|suspended|closed|frozen|locked)|(?:access|account)\\s+will\\s+be\\s+(?:permanently\\s+)?(?:locked|blocked|suspended|closed)|debit card|credit card|unauthorized\\s+(?:transaction|access|debit)|(?:unusual|suspicious)\\s+activity|verify\\s+(?:your\\s+)?(?:identity|account|kyc|details|credentials)|final notice)\\b").containsMatchIn(lower)) {
+                score += 35
+                reasons.add("Fabricates urgent account suspension, identity verification, or unusual activity alert")
             }
 
             if (Regex("\\b(won|lottery|jackpot|claim\\s+(?:your\\s+)?(?:prize|reward|refund)|pre-?approved loan|rummy|bonus cash|reward points)\\b").containsMatchIn(lower)) {
@@ -410,52 +434,33 @@ class CyberShieldNotificationListenerService : NotificationListenerService() {
             (hasPhishingKeywords && urls.isNotEmpty()) ||
             phishingKeywordCount >= 2 ||
             isEmailPhishingTrigger ||
-            localScore >= 45
-        val apiBaseUrl = prefs.getString(KEY_API_BASE_URL, null)?.trim()?.trimEnd('/')
-        if (!apiBaseUrl.isNullOrEmpty()) {
-            val authToken = prefs.getString(KEY_AUTH_TOKEN, null)?.trim()
-            analyzeWithBackendAsync(
-                apiBaseUrl = apiBaseUrl,
-                authToken = authToken,
-                pkgName = pkgName,
-                commType = commType,
-                targetScreen = targetScreen,
-                sourceAppLabel = sourceAppLabel,
-                sanitizedTitle = sanitizedTitle,
-                sanitizedText = sanitizedText,
-                emailSender = emailSender,
-                emailSubject = emailSubject,
-                subText = subText,
-                postTime = sbn.postTime,
-                notificationId = sbn.id + 100000,
-                localFallbackThreat = localHighConfidenceThreat
-            )
-        } else if (localHighConfidenceThreat) {
-            val alertTitle = if (isEmail) "CyberShield Alert: Phishing Email Detected" else "CyberShield $localCls [$sourceAppLabel]"
-            val reasonText = if (localReasons.isNotEmpty()) localReasons.joinToString(". ") else "Suspicious phishing pattern detected in $sourceAppLabel notification."
-            val alertMsg = if (isEmail) {
-                "Sender: $emailSender\n$reasonText Do not tap links."
-            } else {
-                "$reasonText ($localScore% risk). Do not tap links or share OTPs."
-            }
-            postLocalAlert(
-                title = alertTitle,
-                message = alertMsg,
-                notificationId = sbn.id + 100000,
-                screen = targetScreen,
-                commType = commType,
-                sender = if (isEmail) emailSender else sanitizedTitle.ifEmpty { sourceAppLabel },
-                subject = emailSubject,
-                content = sanitizedText,
-                riskScore = maxOf(65, localScore),
-                classification = if (localScore >= 70) "Critical" else "High Risk",
-                explanation = reasonText,
-                recommendation = "Do not click links or provide credentials."
-            )
-        }
+            localScore >= 40
+        val apiBaseUrl = resolveApiBaseUrl(prefs)
+        val authToken = prefs.getString(KEY_AUTH_TOKEN, null)?.trim()
+        analyzeWithBackendAsync(
+            prefs = prefs,
+            apiBaseUrl = apiBaseUrl,
+            authToken = authToken,
+            pkgName = pkgName,
+            commType = commType,
+            targetScreen = targetScreen,
+            sourceAppLabel = sourceAppLabel,
+            sanitizedTitle = sanitizedTitle,
+            sanitizedText = sanitizedText,
+            emailSender = emailSender,
+            emailSubject = emailSubject,
+            subText = subText,
+            postTime = sbn.postTime,
+            notificationId = sbn.id + 100000,
+            localScore = localScore,
+            localClassification = localCls,
+            localReasons = localReasons,
+            localFallbackThreat = localHighConfidenceThreat
+        )
     }
 
     private fun analyzeWithBackendAsync(
+        prefs: SharedPreferences,
         apiBaseUrl: String,
         authToken: String?,
         pkgName: String,
@@ -469,6 +474,9 @@ class CyberShieldNotificationListenerService : NotificationListenerService() {
         subText: String,
         postTime: Long,
         notificationId: Int,
+        localScore: Int,
+        localClassification: String,
+        localReasons: List<String>,
         localFallbackThreat: Boolean
     ) {
         try {
@@ -506,93 +514,171 @@ class CyberShieldNotificationListenerService : NotificationListenerService() {
                     if (conn.responseCode == HttpURLConnection.HTTP_OK) {
                         val responseBody = BufferedReader(InputStreamReader(conn.inputStream)).use { it.readText() }
                         val json = JSONObject(responseBody)
-                        val riskScore = if (json.has("risk_score")) json.optInt("risk_score", 0) else json.optInt("overall_risk_score", 0)
-                        val classification = json.optString("classification", "Safe")
+                        val remoteScore = if (json.has("risk_score")) json.optInt("risk_score", 0) else json.optInt("overall_risk_score", 0)
+                        val effectiveScore = maxOf(remoteScore, localScore)
+                        var classification = json.optString("classification", "Safe")
+                        if (effectiveScore >= 70 && classification.equals("Safe", true)) classification = "Critical"
+                        else if (effectiveScore >= 50 && classification.equals("Safe", true)) classification = "High Risk"
+                        else if (effectiveScore >= 35 && classification.equals("Safe", true)) classification = "Suspicious"
+
                         val explanation = json.optString(
                             "explanation",
-                            "Suspicious content detected in $sourceAppLabel notification."
+                            if (localReasons.isNotEmpty()) localReasons.joinToString(". ")
+                            else "Analyzed $sourceAppLabel notification."
                         )
                         val recommendedAction = json.optString(
                             "recommended_action",
-                            "Do not click links or provide credentials. Inspect in CyberShield."
+                            if (effectiveScore >= 35) "Do not click links or provide credentials. Inspect in CyberShield."
+                            else "Message verified Safe by CyberShield."
                         )
 
-                        if (riskScore >= 45 || classification.equals("High Risk", true) ||
+                        val isThreat = effectiveScore >= 35 ||
+                            classification.equals("High Risk", true) ||
                             classification.equals("Critical", true) ||
                             classification.equals("Malicious", true) ||
-                            (classification.equals("Suspicious", true) && riskScore >= 40)
-                        ) {
-                            val alertTitle = if (commType == "email") {
-                                if (classification.equals("Critical", true)) "CyberShield ALERT: Phishing Email Detected"
-                                else "CyberShield Security Warning: Suspicious Email"
-                            } else {
-                                "CyberShield $classification [Notification Monitor]"
-                            }
-                            val alertMsg = if (commType == "email") {
-                                "From: $emailSender\nRisk: $classification ($riskScore/100) • $explanation"
-                            } else {
-                                "$sourceAppLabel ($riskScore% risk): $explanation"
-                            }
+                            classification.equals("Suspicious", true)
 
+                        val senderDisp = if (commType == "email") emailSender else sanitizedTitle.ifEmpty { sourceAppLabel }
+                        val smsDedupKey = "sms_${senderDisp.lowercase()}_${sanitizedText.take(40).lowercase()}"
+                        if (isThreat) {
+                            if (commType != "sms" || !shouldSkipDuplicateNotificationAlert(prefs, smsDedupKey)) {
+                                val alertTitle = if (commType == "email") {
+                                    if (classification.equals("Critical", true)) "CyberShield ALERT: Phishing Email Detected"
+                                    else "CyberShield Security Warning: Suspicious Email"
+                                } else if (commType == "sms") {
+                                    "CyberShield RISKY SMS: $senderDisp ($effectiveScore% Risk)"
+                                } else {
+                                    "CyberShield $classification [$sourceAppLabel]"
+                                }
+                                val alertMsg = if (commType == "email") {
+                                    "From: $emailSender\nRisk: $classification ($effectiveScore/100) • $explanation"
+                                } else {
+                                    "$sourceAppLabel ($effectiveScore% $classification): $explanation"
+                                }
+
+                                postLocalAlert(
+                                    title = alertTitle,
+                                    message = alertMsg,
+                                    notificationId = notificationId,
+                                    screen = targetScreen,
+                                    commType = commType,
+                                    sender = senderDisp,
+                                    subject = emailSubject,
+                                    content = sanitizedText,
+                                    riskScore = effectiveScore,
+                                    classification = classification,
+                                    explanation = explanation,
+                                    recommendation = recommendedAction,
+                                    isThreat = true
+                                )
+                            }
+                        } else if (commType == "sms") {
+                            if (!shouldSkipDuplicateNotificationAlert(prefs, smsDedupKey)) {
+                                postLocalAlert(
+                                    title = "CyberShield Safe SMS: $senderDisp",
+                                    message = "Risk Score: $effectiveScore/100 (Safe) • No smishing or malicious links found.",
+                                    notificationId = notificationId,
+                                    screen = targetScreen,
+                                    commType = commType,
+                                    sender = senderDisp,
+                                    subject = emailSubject,
+                                    content = sanitizedText,
+                                    riskScore = effectiveScore,
+                                    classification = "Safe",
+                                    explanation = explanation,
+                                    recommendation = recommendedAction,
+                                    isThreat = false
+                                )
+                            }
+                        }
+                    } else {
+                        val senderDisp = if (commType == "email") emailSender else sanitizedTitle.ifEmpty { sourceAppLabel }
+                        val smsDedupKey = "sms_${senderDisp.lowercase()}_${sanitizedText.take(40).lowercase()}"
+                        if (localFallbackThreat) {
+                            if (commType != "sms" || !shouldSkipDuplicateNotificationAlert(prefs, smsDedupKey)) {
+                                val effScore = maxOf(65, localScore)
+                                val effClass = if (effScore >= 70) "Critical" else "High Risk"
+                                val reasonDesc = if (localReasons.isNotEmpty()) localReasons.joinToString(". ") else "Suspicious phishing pattern detected in $sourceAppLabel."
+                                val alertTitle = if (commType == "email") "CyberShield Alert: Phishing Email Detected"
+                                    else if (commType == "sms") "CyberShield RISKY SMS: $senderDisp ($effScore% Risk)"
+                                    else "CyberShield Warning [Notification Monitor]"
+                                postLocalAlert(
+                                    title = alertTitle,
+                                    message = "$reasonDesc ($effScore% risk). Do not tap links.",
+                                    notificationId = notificationId,
+                                    screen = targetScreen,
+                                    commType = commType,
+                                    sender = senderDisp,
+                                    subject = emailSubject,
+                                    content = sanitizedText,
+                                    riskScore = effScore,
+                                    classification = effClass,
+                                    explanation = reasonDesc,
+                                    recommendation = "Do not click links or enter passwords.",
+                                    isThreat = true
+                                )
+                            }
+                        } else if (commType == "sms" && !shouldSkipDuplicateNotificationAlert(prefs, smsDedupKey)) {
                             postLocalAlert(
-                                title = alertTitle,
-                                message = alertMsg,
+                                title = "CyberShield Safe SMS: $senderDisp",
+                                message = "Risk Score: $localScore/100 (Safe) • Local protection check passed.",
                                 notificationId = notificationId,
                                 screen = targetScreen,
                                 commType = commType,
-                                sender = if (commType == "email") emailSender else sanitizedTitle.ifEmpty { sourceAppLabel },
+                                sender = senderDisp,
                                 subject = emailSubject,
                                 content = sanitizedText,
-                                riskScore = riskScore,
-                                classification = classification,
-                                explanation = explanation,
-                                recommendation = recommendedAction
+                                riskScore = localScore,
+                                classification = localClassification,
+                                explanation = "No phishing or spam indicators found (offline check).",
+                                recommendation = "Message appears safe.",
+                                isThreat = false
                             )
                         }
-                    } else if (localFallbackThreat) {
-                        val alertTitle = if (commType == "email") "CyberShield Alert: Phishing Email Detected" else "CyberShield Warning [Notification Monitor]"
-                        val alertMsg = if (commType == "email") {
-                            "From: $emailSender\nSuspicious phishing indicator detected in $sourceAppLabel email. Do not tap links."
-                        } else {
-                            "Suspicious link detected in $sourceAppLabel notification. Do not tap or submit credentials."
-                        }
-                        postLocalAlert(
-                            title = alertTitle,
-                            message = alertMsg,
-                            notificationId = notificationId,
-                            screen = targetScreen,
-                            commType = commType,
-                            sender = if (commType == "email") emailSender else sanitizedTitle.ifEmpty { sourceAppLabel },
-                            subject = emailSubject,
-                            content = sanitizedText,
-                            riskScore = 65,
-                            classification = "Warning",
-                            explanation = "Suspicious phishing link detected in $sourceAppLabel notification.",
-                            recommendation = "Do not click links or enter passwords."
-                        )
                     }
                 } catch (e: Exception) {
                     Log.d(TAG, "Backend notification analysis skipped/offline: ${e.message}")
+                    val senderDisp = if (commType == "email") emailSender else sanitizedTitle.ifEmpty { sourceAppLabel }
+                    val smsDedupKey = "sms_${senderDisp.lowercase()}_${sanitizedText.take(40).lowercase()}"
                     if (localFallbackThreat) {
-                        val alertTitle = if (commType == "email") "CyberShield Alert: Phishing Email Detected" else "CyberShield Warning [Notification Monitor]"
-                        val alertMsg = if (commType == "email") {
-                            "From: $emailSender\nOffline heuristic alert: Suspicious phishing pattern in $sourceAppLabel."
-                        } else {
-                            "Suspicious link detected in $sourceAppLabel notification (offline check). Do not tap or submit credentials."
+                        if (commType != "sms" || !shouldSkipDuplicateNotificationAlert(prefs, smsDedupKey)) {
+                            val effScore = maxOf(65, localScore)
+                            val effClass = if (effScore >= 70) "Critical" else "High Risk"
+                            val reasonDesc = if (localReasons.isNotEmpty()) localReasons.joinToString(". ") else "Suspicious pattern detected in $sourceAppLabel notification (offline check)."
+                            val alertTitle = if (commType == "email") "CyberShield Alert: Phishing Email Detected"
+                                else if (commType == "sms") "CyberShield RISKY SMS: $senderDisp ($effScore% Risk)"
+                                else "CyberShield Warning [Notification Monitor]"
+                            postLocalAlert(
+                                title = alertTitle,
+                                message = "$reasonDesc ($effScore% risk • offline check). Do not tap links.",
+                                notificationId = notificationId,
+                                screen = targetScreen,
+                                commType = commType,
+                                sender = senderDisp,
+                                subject = emailSubject,
+                                content = sanitizedText,
+                                riskScore = effScore,
+                                classification = effClass,
+                                explanation = reasonDesc,
+                                recommendation = "Verify through independent channels before opening links.",
+                                isThreat = true
+                            )
                         }
+                    } else if (commType == "sms" && !shouldSkipDuplicateNotificationAlert(prefs, smsDedupKey)) {
                         postLocalAlert(
-                            title = alertTitle,
-                            message = alertMsg,
+                            title = "CyberShield Safe SMS: $senderDisp",
+                            message = "Risk Score: $localScore/100 (Safe) • Offline protection check passed.",
                             notificationId = notificationId,
                             screen = targetScreen,
                             commType = commType,
-                            sender = if (commType == "email") emailSender else sanitizedTitle.ifEmpty { sourceAppLabel },
+                            sender = senderDisp,
                             subject = emailSubject,
                             content = sanitizedText,
-                            riskScore = 65,
-                            classification = "Warning",
-                            explanation = "Suspicious pattern detected in $sourceAppLabel notification (offline check).",
-                            recommendation = "Verify through independent channels before opening links."
+                            riskScore = localScore,
+                            classification = localClassification,
+                            explanation = "No phishing or spam indicators found (offline check).",
+                            recommendation = "Message appears safe.",
+                            isThreat = false
                         )
                     }
                 } finally {
@@ -644,14 +730,17 @@ class CyberShieldNotificationListenerService : NotificationListenerService() {
 
     private fun createNotificationChannel() {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-            val importance = NotificationManager.IMPORTANCE_HIGH
-            val channel = NotificationChannel(CHANNEL_ID, CHANNEL_NAME, importance).apply {
+            val manager = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+            val alertChannel = NotificationChannel(CHANNEL_ID, CHANNEL_NAME, NotificationManager.IMPORTANCE_HIGH).apply {
                 description = "Real-time threat alerts from CyberShield protection engine"
                 enableLights(true)
                 enableVibration(true)
             }
-            val manager = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
-            manager.createNotificationChannel(channel)
+            val statusChannel = NotificationChannel(CHANNEL_STATUS_ID, CHANNEL_STATUS_NAME, NotificationManager.IMPORTANCE_DEFAULT).apply {
+                description = "Verification status notifications for safe incoming calls and SMS"
+            }
+            manager.createNotificationChannel(alertChannel)
+            manager.createNotificationChannel(statusChannel)
         }
     }
 
@@ -667,10 +756,12 @@ class CyberShieldNotificationListenerService : NotificationListenerService() {
         riskScore: Int = 0,
         classification: String = "Warning",
         explanation: String = "",
-        recommendation: String = ""
+        recommendation: String = "",
+        isThreat: Boolean = true
     ) {
         try {
             val manager = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+            val channelId = if (isThreat) CHANNEL_ID else CHANNEL_STATUS_ID
 
             val launchIntent = Intent(this, MainActivity::class.java).apply {
                 action = "com.example.mobile.ACTION_VIEW_THREAT"
@@ -699,11 +790,11 @@ class CyberShieldNotificationListenerService : NotificationListenerService() {
                 }
             )
 
-            val publicVersion = NotificationCompat.Builder(this, CHANNEL_ID)
-                .setSmallIcon(android.R.drawable.ic_dialog_alert)
-                .setContentTitle("CyberShield Security Alert")
-                .setContentText("Unlock device to view redacted security details.")
-                .setPriority(NotificationCompat.PRIORITY_HIGH)
+            val publicVersion = NotificationCompat.Builder(this, channelId)
+                .setSmallIcon(if (isThreat) android.R.drawable.ic_dialog_alert else android.R.drawable.ic_dialog_info)
+                .setContentTitle(if (isThreat) "CyberShield Security Alert" else "CyberShield Protection Check")
+                .setContentText("Unlock device to view verification details.")
+                .setPriority(if (isThreat) NotificationCompat.PRIORITY_HIGH else NotificationCompat.PRIORITY_DEFAULT)
                 .build()
 
             val bigTextMessage = if (commType == "email") {
@@ -712,12 +803,12 @@ class CyberShieldNotificationListenerService : NotificationListenerService() {
                 message
             }
 
-            val builder = NotificationCompat.Builder(this, CHANNEL_ID)
-                .setSmallIcon(android.R.drawable.ic_dialog_alert)
+            val builder = NotificationCompat.Builder(this, channelId)
+                .setSmallIcon(if (isThreat) android.R.drawable.ic_dialog_alert else android.R.drawable.ic_dialog_info)
                 .setContentTitle(title)
                 .setContentText(message)
                 .setStyle(NotificationCompat.BigTextStyle().bigText(bigTextMessage))
-                .setPriority(NotificationCompat.PRIORITY_HIGH)
+                .setPriority(if (isThreat) NotificationCompat.PRIORITY_HIGH else NotificationCompat.PRIORITY_DEFAULT)
                 .setVisibility(NotificationCompat.VISIBILITY_PRIVATE)
                 .setPublicVersion(publicVersion)
                 .setContentIntent(pendingIntent)

@@ -5,8 +5,10 @@ import base64
 from datetime import datetime, timezone
 import os
 import re
+import time
 from typing import Any, Dict, List, Optional, Tuple
 from urllib.parse import urlparse
+import uuid
 
 from fastapi import Depends, FastAPI, File, Request, UploadFile, HTTPException, Query, status
 from fastapi.middleware.cors import CORSMiddleware
@@ -239,6 +241,8 @@ SCAN_HISTORY: List[Dict[str, Any]] = list(history_repo.get_all(limit=1000))
 _SCAN_TYPE_TO_MODULE = {
     "URL": "url_scanner",
     "SMS": "sms_scanner",
+    "CALL": "call_screening",
+    "NOTIFICATION": "notification_monitor",
     "QR": "qr_scanner",
     "SCREENSHOT": "screenshot_analyzer",
     "APK": "apk_analyzer",
@@ -248,6 +252,50 @@ _SCAN_TYPE_TO_MODULE = {
     "GMAIL": "gmail_integration",
     "INSTALLED_APPS": "installed_app_audit",
 }
+
+_COMM_HISTORY_DEDUP: Dict[str, float] = {}
+
+
+def _record_comm_scan_history_once(
+    scan_type: str,
+    target: str,
+    summary: str,
+    risk_score: int,
+    classification: str,
+    details: Optional[Dict[str, Any]] = None,
+    dedup_key: Optional[str] = None,
+    user_id: Optional[str] = None,
+) -> Optional[Dict[str, Any]]:
+    """Persist automatic Call / SMS / Notification / Email scan once per 20s event window."""
+    key = (dedup_key or f"{scan_type.upper()}:{target.strip().lower()}").strip()
+    now_ts = time.time()
+    # Prune expired keys cleanly
+    if len(_COMM_HISTORY_DEDUP) > 200:
+        stale = [k for k, ts in _COMM_HISTORY_DEDUP.items() if now_ts - ts > 60]
+        for k in stale:
+            _COMM_HISTORY_DEDUP.pop(k, None)
+    prev_ts = _COMM_HISTORY_DEDUP.get(key)
+    if prev_ts is not None and (now_ts - prev_ts) < 20.0:
+        return None
+    _COMM_HISTORY_DEDUP[key] = now_ts
+
+    low_cls = (classification or "Safe").lower()
+    badge = (
+        "safe"
+        if low_cls == "safe" or risk_score < 25
+        else ("warning" if low_cls in ("suspicious", "low risk") or risk_score < 50 else "danger")
+    )
+    return record_scan_event(
+        scan_type=scan_type.upper(),
+        target=target or "Unknown",
+        summary=summary,
+        status_badge=badge,
+        risk_score=int(max(0, min(100, risk_score))),
+        classification=classification,
+        details=details,
+        user_id=user_id,
+    )
+
 
 def record_scan_event(
     scan_type: str,
@@ -260,7 +308,7 @@ def record_scan_event(
     user_id: Optional[str] = None,
 ) -> Dict[str, Any]:
     """Record an audit trail item in SQLite database, in-memory cache, and Smart Event Engine."""
-    scan_id = f"scan-{len(SCAN_HISTORY) + 1:04d}"
+    scan_id = f"scan-{len(SCAN_HISTORY) + 1:04d}-{uuid.uuid4().hex[:6]}"
     timestamp = datetime.now(timezone.utc).isoformat()
 
     merged_details = dict(details) if details else {}
@@ -2074,6 +2122,27 @@ def screen_incoming_call_endpoint(
         metadata={"caller_name": request.caller_name, "report_count": report_count, "recommended_action": recommended_action},
     )
 
+    _record_comm_scan_history_once(
+        scan_type="CALL",
+        target=display_phone,
+        summary=explanation,
+        risk_score=spam_score,
+        classification=classification,
+        details={
+            "caller_name": request.caller_name,
+            "normalized_number": norm_phone,
+            "is_known_spam": is_known_spam,
+            "confidence": confidence,
+            "report_count": report_count,
+            "evidence_tags": evidence_tags,
+            "recommended_action": recommended_action,
+            "explanation": explanation,
+            "source_override": "communication",
+        },
+        dedup_key=f"CALL:{norm_phone}",
+        user_id=current_user.uid,
+    )
+
     return CallScreenResponse(
         phone_number=raw_number,
         normalized_number=norm_phone,
@@ -2302,6 +2371,37 @@ async def analyze_notification_endpoint(
         analysis_status="analyzed",
         create_alert=False,
         metadata={"package_name": request.package_name, "redacted_sensitive_data": was_redacted, "detected_urls_count": len(detected_urls)},
+    )
+
+    pkg_low = request.package_name.lower()
+    hist_scan_type = (
+        "EMAIL"
+        if is_email_notification
+        else ("SMS" if ("sms" in pkg_low or "messag" in pkg_low or "mms" in pkg_low) else "NOTIFICATION")
+    )
+    hist_target = (
+        f"{sanitized_title}: {sanitized_text[:80]}".strip(": ")
+        if sanitized_title
+        else (sanitized_text[:100] or request.package_name)
+    )
+    _record_comm_scan_history_once(
+        scan_type=hist_scan_type,
+        target=hist_target,
+        summary=explanation,
+        risk_score=overall_risk_score,
+        classification=classification,
+        details={
+            "package_name": request.package_name,
+            "sender": sanitized_title,
+            "sanitized_text": sanitized_text,
+            "detected_urls": detected_urls,
+            "threat_types": threat_types,
+            "explanation": explanation,
+            "recommendation": recommended_action,
+            "source_override": "communication",
+        },
+        dedup_key=f"{hist_scan_type}:{(sanitized_title or '').lower()}:{(sanitized_text or '')[:60].lower()}",
+        user_id=current_user.uid,
     )
 
     return NotificationAnalyzeResponse(
@@ -4126,6 +4226,48 @@ async def ingest_communication_endpoint(
         create_alert=False,
         metadata={"record_id": record["record_id"], "source_app": req.source_app, "communication_type": comm_type},
     )
+
+    if not is_dup and analysis_status == "analyzed":
+        comm_hist_type = (
+            "CALL"
+            if comm_type == "call"
+            else ("EMAIL" if comm_type == "email" else ("SMS" if comm_type == "sms" else "NOTIFICATION"))
+        )
+        comm_target = (
+            sanitized_sender
+            if comm_type == "call"
+            else (
+                f"{sanitized_sender}: {(sanitized_content or sanitized_subject)[:70]}".strip(": ")
+                if (sanitized_content or sanitized_subject)
+                else sanitized_sender
+            )
+        )
+        comm_dedup = (
+            f"CALL:{norm_phone or sanitized_sender}"
+            if comm_type == "call"
+            else f"{comm_hist_type}:{sanitized_sender.lower()}:{(sanitized_content or sanitized_subject)[:60].lower()}"
+        )
+        _record_comm_scan_history_once(
+            scan_type=comm_hist_type,
+            target=comm_target,
+            summary=explanation,
+            risk_score=risk_score,
+            classification=classification,
+            details={
+                "record_id": record["record_id"],
+                "source_app": req.source_app,
+                "communication_type": comm_type,
+                "sender": sanitized_sender,
+                "caller_name": req.caller_name,
+                "threat_categories": threat_categories,
+                "findings": findings,
+                "explanation": explanation,
+                "recommendation": recommended_action,
+                "source_override": "communication",
+            },
+            dedup_key=comm_dedup,
+            user_id=current_user.uid,
+        )
 
     return CommunicationRecordResponse(**record, is_duplicate=is_dup)
 

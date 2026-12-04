@@ -218,7 +218,7 @@ class LocalCommunicationDetector {
         'Scammers impose artificial deadlines to prevent victims from verifying claims.',
       ),
       _SmsRule(
-        RegExp(r'\b(account\s+will\s+be\s+(?:blocked|suspended|closed|terminated|deactivated)|last\s+warning|final\s+notice|permanent\s+closure)\b', caseSensitive: false),
+        RegExp(r'\b((?:access|account)\s+will\s+be\s+(?:permanently\s+)?(?:blocked|suspended|closed|terminated|deactivated|locked)|(?:temporarily|permanently)\s+(?:locked|suspended|blocked|closed)|last\s+warning|final\s+notice|permanent\s+closure)\b', caseSensitive: false),
         'urgency_and_coercion',
         'Account Suspension Threat',
         'Severe penalty and account suspension ultimatum detected',
@@ -237,13 +237,13 @@ class LocalCommunicationDetector {
         severe: true,
       ),
       _SmsRule(
-        RegExp(r'\b(bank\s+account\s+(?:[a-z]+\s+){0,3}(?:blocked|suspended|frozen|debited)|debit\s+card\s+(?:[a-z]+\s+){0,3}(?:blocked|expired|restricted)|credit\s+card\s+(?:[a-z]+\s+){0,3}(?:blocked|suspended|limit)|unauthorized\s+(?:transaction|access|charge|withdrawal|login)|reward\s+points?\s+(?:expir(?:ing|e)|redeem))\b', caseSensitive: false),
+        RegExp(r'\b(bank\s+account\s+(?:[a-z]+\s+){0,4}(?:blocked|suspended|frozen|debited|locked)|(?:bank\s+)?account\s+(?:has\s+been\s+|is\s+)(?:temporarily\s+|permanently\s+)?(?:blocked|suspended|frozen|locked)|verify\s+(?:your\s+)?(?:identity|account|details|credentials)|(?:unusual|suspicious)\s+activity|debit\s+card\s+(?:[a-z]+\s+){0,3}(?:blocked|expired|restricted)|credit\s+card\s+(?:[a-z]+\s+){0,3}(?:blocked|suspended|limit)|unauthorized\s+(?:transaction|access|charge|withdrawal|login)|reward\s+points?\s+(?:expir(?:ing|e)|redeem))\b', caseSensitive: false),
         'fake_bank_kyc_alert',
         'Fabricated Banking / Reward Alert',
-        'Fabricated banking alert, reward expiry, or unauthorized access warning detected',
+        'Fabricated banking alert, account suspension, or unauthorized access warning detected',
         30,
         'High',
-        'Fake card block or unauthorized debit alerts lure users into phishing portals.',
+        'Fake card block, account suspension, or unauthorized debit alerts lure users into phishing portals.',
         severe: true,
       ),
       _SmsRule(

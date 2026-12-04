@@ -52,6 +52,14 @@ void main() {
       expect(res.classification, 'Malicious');
     });
 
+    test('Detects temporarily suspended / permanently locked bank phishing SMS', () {
+      final res = LocalCommunicationDetector.analyzeSms(
+        'URGENT: Your bank account has been temporarily suspended due to unusual activity. Verify your identity within 12 hours or your access will be permanently locked: [example-link]',
+      );
+      expect(res.riskScore, greaterThanOrEqualTo(70));
+      expect(res.classification, 'Malicious');
+    });
+
     test('Normal SMS stays Safe', () {
       final res = LocalCommunicationDetector.analyzeSms(
         'Hey Alex, see you tomorrow at 10am at the office!',

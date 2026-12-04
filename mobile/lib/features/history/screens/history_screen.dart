@@ -33,14 +33,16 @@ class _HistoryScreenState extends State<HistoryScreen> {
 
   static const List<String> _typeFilters = [
     'ALL',
-    'URL',
+    'CALL',
     'SMS',
+    'URL',
     'QR',
     'SCREENSHOT',
     'APK',
     'PERMISSIONS',
     'EMAIL',
     'FILE',
+    'NOTIFICATION',
   ];
 
   static const List<String> _classificationFilters = [
@@ -65,48 +67,67 @@ class _HistoryScreenState extends State<HistoryScreen> {
     });
 
     try {
-      // Prioritize authenticated user's Cloud Firestore history
-      if (FirestoreHistoryService.instance.isAuthenticated) {
-        final cloudItems = await FirestoreHistoryService.instance.fetchHistory(
-          scanType: _selectedType == 'ALL' ? null : _selectedType,
-          classification: _selectedClassification == 'ALL'
-              ? null
-              : _selectedClassification,
-        );
+      final typeArg = _selectedType == 'ALL' ? null : _selectedType;
+      final clsArg =
+          _selectedClassification == 'ALL' ? null : _selectedClassification;
 
-        if (mounted) {
-          setState(() {
-            _isLoading = false;
-            _isCloudSource = true;
-            _scans = cloudItems;
-            _totalCount = cloudItems.length;
-          });
-          return;
+      final merged = <HistoryItem>[];
+      final seenKeys = <String>{};
+
+      void addUnique(HistoryItem item) {
+        final tsKey = item.timestamp.length >= 16
+            ? item.timestamp.substring(0, 16)
+            : item.timestamp;
+        final dedupKey =
+            '${item.scanType.toUpperCase()}|${item.target.trim().toLowerCase()}|$tsKey';
+        if (seenKeys.add(dedupKey)) {
+          merged.add(item);
         }
       }
 
-      // Fallback or unauthenticated: read from backend SQLite API
-      final result = await ApiService.getHistory(
-        scanType: _selectedType == 'ALL' ? null : _selectedType,
-        classification:
-            _selectedClassification == 'ALL' ? null : _selectedClassification,
+      bool hasCloud = false;
+      if (FirestoreHistoryService.instance.isAuthenticated) {
+        hasCloud = true;
+        final cloudItems = await FirestoreHistoryService.instance.fetchHistory(
+          scanType: typeArg,
+          classification: clsArg,
+        );
+        for (final item in cloudItems) {
+          addUnique(item);
+        }
+      }
+
+      // Also fetch backend SQLite audit history so background Call/SMS/Notification
+      // scans recorded directly by native Android services appear immediately!
+      final backendRes = await ApiService.getHistory(
+        scanType: typeArg,
+        classification: clsArg,
       );
+      if (backendRes['status'] != 'error') {
+        final list = backendRes['scans'] as List? ?? [];
+        for (final raw in list) {
+          addUnique(HistoryItem.fromJson(Map<String, dynamic>.from(raw as Map)));
+        }
+      } else if (!hasCloud) {
+        if (mounted) {
+          setState(() {
+            _isLoading = false;
+            _isCloudSource = false;
+            _errorMessage =
+                backendRes['message'] ?? 'Could not retrieve history logs';
+          });
+        }
+        return;
+      }
+
+      merged.sort((a, b) => b.timestamp.compareTo(a.timestamp));
 
       if (mounted) {
         setState(() {
           _isLoading = false;
-          _isCloudSource = false;
-          if (result['status'] == 'error') {
-            _errorMessage =
-                result['message'] ?? 'Could not retrieve history logs';
-          } else {
-            _totalCount = result['total_count'] as int? ?? 0;
-            final list = result['scans'] as List? ?? [];
-            _scans = list
-                .map((e) =>
-                    HistoryItem.fromJson(Map<String, dynamic>.from(e as Map)))
-                .toList();
-          }
+          _isCloudSource = hasCloud;
+          _scans = merged;
+          _totalCount = merged.length;
         });
       }
     } catch (e) {

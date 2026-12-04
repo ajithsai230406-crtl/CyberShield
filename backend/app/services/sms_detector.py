@@ -64,7 +64,7 @@ class SMSThreatDetector:
                 "Cybercriminals use artificial time constraints to induce panic and prevent victims from verifying claims.",
             ),
             (
-                re.compile(r"\b(account\s+will\s+be\s+(?:blocked|suspended|closed|terminated|deactivated)|last\s+warning|final\s+notice|permanent\s+closure)\b", re.I),
+                re.compile(r"\b((?:access|account)\s+will\s+be\s+(?:permanently\s+)?(?:blocked|suspended|closed|terminated|deactivated|locked)|(?:temporarily|permanently)\s+(?:locked|suspended|blocked|closed)|last\s+warning|final\s+notice|permanent\s+closure)\b", re.I),
                 "Severe penalty and account suspension ultimatum detected",
                 25,
                 "Threats of account termination or service revocation are typical hallmarks of social engineering scare tactics.",
@@ -86,10 +86,10 @@ class SMSThreatDetector:
                 "Fraudsters impersonate banks demanding urgent KYC/PAN renewal via unverified portals to steal identity documents.",
             ),
             (
-                re.compile(r"\b(bank\s+account\s+(?:[a-z]+\s+){0,3}(?:blocked|suspended|frozen|debited)|debit\s+card\s+(?:[a-z]+\s+){0,3}(?:blocked|expired|restricted)|credit\s+card\s+(?:[a-z]+\s+){0,3}(?:blocked|suspended|limit)|unauthorized\s+(?:transaction|access|charge|withdrawal|login)|reward\s+points?\s+(?:expir(?:ing|e)|redeem)|redeem\s+(?:your\s+)?points)\b", re.I),
-                "Fabricated banking alert, reward expiry, or unauthorized access warning detected",
+                re.compile(r"\b(bank\s+account\s+(?:[a-z]+\s+){0,4}(?:blocked|suspended|frozen|debited|locked)|(?:bank\s+)?account\s+(?:has\s+been\s+|is\s+)(?:temporarily\s+|permanently\s+)?(?:blocked|suspended|frozen|locked)|verify\s+(?:your\s+)?(?:identity|account|details|credentials)|(?:unusual|suspicious)\s+activity|debit\s+card\s+(?:[a-z]+\s+){0,3}(?:blocked|expired|restricted)|credit\s+card\s+(?:[a-z]+\s+){0,3}(?:blocked|suspended|limit)|unauthorized\s+(?:transaction|access|charge|withdrawal|login)|reward\s+points?\s+(?:expir(?:ing|e)|redeem)|redeem\s+(?:your\s+)?points)\b", re.I),
+                "Fabricated banking alert, account suspension, or unauthorized access warning detected",
                 30,
-                "Fake alerts regarding card blocking, reward point expiration, or unauthorized access trick users into cloned portals.",
+                "Fake alerts regarding card blocking, account suspension, or unauthorized access trick users into cloned portals.",
             ),
             (
                 re.compile(r"\b(electricity\s+(?:power|supply|connection|bill)\s+(?:will\s+be\s+)?(?:disconnected|cut|not\s+updated)|sim\s+(?:card\s+)?(?:will\s+be\s+)?(?:blocked|deactivated|suspended)|e-?challan|traffic\s+challan|fastag\s+(?:blocked|kyc|suspended)|pm\s+kisan|epfo\s+(?:kyc|claim))\b", re.I),

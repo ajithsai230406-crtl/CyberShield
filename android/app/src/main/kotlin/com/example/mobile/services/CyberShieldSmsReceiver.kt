@@ -122,9 +122,9 @@ class CyberShieldSmsReceiver : BroadcastReceiver() {
                         "Suspicious smishing pattern detected in incoming SMS."
                     }
 
-                    val apiBaseUrl = prefs.getString(KEY_API_BASE_URL, null)?.trim()?.trimEnd('/')
+                    val apiBaseUrl = CyberShieldNotificationListenerService.resolveApiBaseUrl(prefs)
                     val authToken = prefs.getString(KEY_AUTH_TOKEN, null)?.trim()
-                    if (!apiBaseUrl.isNullOrEmpty()) {
+                    run {
                         var conn: HttpURLConnection? = null
                         try {
                             val isoFormat = SimpleDateFormat("yyyy-MM-dd'T'HH:mm:ss'Z'", Locale.US).apply {
@@ -168,17 +168,22 @@ class CyberShieldSmsReceiver : BroadcastReceiver() {
                         }
                     }
 
-                    if (finalScore >= 40 || finalClass.equals("Suspicious", true) ||
-                        finalClass.equals("High Risk", true) || finalClass.equals("Critical", true) ||
+                    val isThreat = finalScore >= 35 ||
+                        finalClass.equals("Suspicious", true) ||
+                        finalClass.equals("High Risk", true) ||
+                        finalClass.equals("Critical", true) ||
                         finalClass.equals("Malicious", true)
-                    ) {
+
+                    val smsDedupKey = "sms_${sender.lowercase()}_${sanitizedBody.take(40).lowercase()}"
+                    if (!CyberShieldNotificationListenerService.shouldSkipDuplicateNotificationAlert(prefs, smsDedupKey)) {
                         postSmsThreatAlert(
                             context = appContext,
                             sender = sender,
                             sanitizedBody = sanitizedBody,
-                            classification = finalClass,
+                            classification = if (isThreat) finalClass else "Safe",
                             riskScore = finalScore,
-                            explanation = explanation
+                            explanation = if (isThreat) explanation else "No smishing or malicious links found.",
+                            isThreat = isThreat
                         )
                     }
                 }
@@ -196,11 +201,15 @@ class CyberShieldSmsReceiver : BroadcastReceiver() {
         sanitizedBody: String,
         classification: String,
         riskScore: Int,
-        explanation: String
+        explanation: String,
+        isThreat: Boolean = true
     ) {
         val manager = context.getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager ?: return
+        val statusChannelId = CyberShieldNotificationListenerService.CHANNEL_STATUS_ID
+        val targetChannelId = if (isThreat) CHANNEL_ID else statusChannelId
+
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-            val channel = NotificationChannel(
+            val alertChannel = NotificationChannel(
                 CHANNEL_ID,
                 "CyberShield Threat Alerts",
                 NotificationManager.IMPORTANCE_HIGH
@@ -208,7 +217,13 @@ class CyberShieldSmsReceiver : BroadcastReceiver() {
                 enableLights(true)
                 enableVibration(true)
             }
-            manager.createNotificationChannel(channel)
+            val safeChannel = NotificationChannel(
+                statusChannelId,
+                CyberShieldNotificationListenerService.CHANNEL_STATUS_NAME,
+                NotificationManager.IMPORTANCE_DEFAULT
+            )
+            manager.createNotificationChannel(alertChannel)
+            manager.createNotificationChannel(safeChannel)
         }
 
         val launchIntent = Intent(context, MainActivity::class.java).apply {
@@ -218,7 +233,7 @@ class CyberShieldSmsReceiver : BroadcastReceiver() {
             putExtra("extra_type", "sms")
             putExtra("extra_sender", sender)
             putExtra("extra_content", sanitizedBody)
-            putExtra("extra_title", "CyberShield: $classification SMS")
+            putExtra("extra_title", if (isThreat) "CyberShield: $classification SMS" else "CyberShield Safe SMS")
             putExtra("extra_risk_score", riskScore)
             putExtra("extra_classification", classification)
             putExtra("extra_explanation", explanation)
@@ -236,22 +251,30 @@ class CyberShieldSmsReceiver : BroadcastReceiver() {
             }
         )
 
-        val publicVersion = NotificationCompat.Builder(context, CHANNEL_ID)
-            .setSmallIcon(android.R.drawable.ic_dialog_alert)
-            .setContentTitle("CyberShield SMS Security Alert")
-            .setContentText("Unlock device to inspect flagged SMS details.")
-            .setPriority(NotificationCompat.PRIORITY_HIGH)
+        val publicVersion = NotificationCompat.Builder(context, targetChannelId)
+            .setSmallIcon(if (isThreat) android.R.drawable.ic_dialog_alert else android.R.drawable.ic_dialog_info)
+            .setContentTitle(if (isThreat) "CyberShield SMS Security Alert" else "CyberShield Safe SMS Verified")
+            .setContentText("Unlock device to inspect SMS scan details.")
+            .setPriority(if (isThreat) NotificationCompat.PRIORITY_HIGH else NotificationCompat.PRIORITY_DEFAULT)
             .build()
 
-        val title = "CyberShield: $classification SMS from $sender"
-        val body = "$riskScore% threat risk • $explanation Tap to inspect in SMS Scanner."
+        val title = if (isThreat) {
+            "CyberShield RISKY SMS: $sender ($riskScore% $classification)"
+        } else {
+            "CyberShield Safe SMS: $sender"
+        }
+        val body = if (isThreat) {
+            "$riskScore% threat risk • $explanation Tap to inspect in SMS Scanner."
+        } else {
+            "Risk Score: $riskScore/100 (Safe) • $explanation"
+        }
 
-        val builder = NotificationCompat.Builder(context, CHANNEL_ID)
-            .setSmallIcon(android.R.drawable.ic_dialog_alert)
+        val builder = NotificationCompat.Builder(context, targetChannelId)
+            .setSmallIcon(if (isThreat) android.R.drawable.ic_dialog_alert else android.R.drawable.ic_dialog_info)
             .setContentTitle(title)
             .setContentText(body)
             .setStyle(NotificationCompat.BigTextStyle().bigText(body))
-            .setPriority(NotificationCompat.PRIORITY_HIGH)
+            .setPriority(if (isThreat) NotificationCompat.PRIORITY_HIGH else NotificationCompat.PRIORITY_DEFAULT)
             .setVisibility(NotificationCompat.VISIBILITY_PRIVATE)
             .setPublicVersion(publicVersion)
             .setContentIntent(pendingIntent)
